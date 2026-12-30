@@ -1,0 +1,2 @@
+-- Add local seed data here if you need it. Accounts should be created through
+-- the app so Supabase Auth generates matching auth.users rows.
