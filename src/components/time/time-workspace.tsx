@@ -25,6 +25,8 @@ import {
   createCountdownTimer,
   deleteAlarm,
   deleteCountdownTimer,
+  dismissClockAlert,
+  fetchPendingClockAlerts,
   setAlarmEnabled,
 } from "@/actions/time";
 import type { Alarm, CountdownTimer, Stopwatch } from "@/lib/types";
@@ -132,6 +134,8 @@ type RingingState = {
   kind: "alarm" | "timer";
   title: string;
   subtitle: string;
+  /** Set when this ring came from a durable server notification. */
+  alertId?: string | null;
 };
 
 type TimeWorkspaceInnerProps = {
@@ -199,6 +203,7 @@ function TimeWorkspaceInner({
   const alarmsRef = useRef(alarms);
   const ringingRef = useRef(ringing);
   const timerRecordIdRef = useRef<string | null>(null);
+  const schedulerActiveRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     alarmsRef.current = alarms;
@@ -208,12 +213,15 @@ function TimeWorkspaceInner({
     ringingRef.current = ringing;
   }, [ringing]);
 
-  // One tick per second drives the clock and checks enabled alarms.
+  // One tick per second drives the clock. Alarms normally come from the
+  // server-side scheduler (so they survive a closed tab); only fall back to
+  // in-tab alarm checks if the server scheduler is unavailable.
   useEffect(() => {
     function tick() {
       const current = new Date();
       setNow(current);
 
+      if (schedulerActiveRef.current !== false) return;
       if (ringingRef.current) return;
 
       let fired: Record<string, string> = {};
@@ -261,6 +269,53 @@ function TimeWorkspaceInner({
     return () => window.clearInterval(timer);
   }, []);
 
+  // Poll durable server alerts (alarms + finished timers) so a timer/alarm that
+  // completed while the tab was closed still rings when Time is opened, and
+  // live alarms/timers ring without relying on localStorage state.
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+
+    async function pollAlerts() {
+      if (inFlight || ringingRef.current || document.visibilityState === "hidden") {
+        return;
+      }
+      inFlight = true;
+      try {
+        const result = await fetchPendingClockAlerts();
+        if (cancelled) return;
+        if (typeof result.schedulerActive === "boolean") {
+          schedulerActiveRef.current = result.schedulerActive;
+        }
+        if (!result.ok || result.alerts.length === 0 || ringingRef.current) return;
+        const alert = result.alerts[0];
+        setRinging({
+          alertId: alert.id,
+          kind: alert.kind === "alarm_ring" ? "alarm" : "timer",
+          title: alert.title,
+          subtitle: alert.body,
+        });
+      } catch {
+        // Best-effort polling; the next second tries again.
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    void pollAlerts();
+    const id = window.setInterval(() => void pollAlerts(), 1000);
+    function handleVisibility() {
+      if (document.visibilityState === "visible") void pollAlerts();
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
   // Countdown timer updates four times a second so it finishes promptly.
   useEffect(() => {
     if (!timerRunning || timerEndsAt === null) return;
@@ -272,11 +327,15 @@ function TimeWorkspaceInner({
         setTimerRemaining(0);
         setTimerRunning(false);
         setTimerEndsAt(null);
-        setRinging({
-          kind: "timer",
-          title: "Time's up!",
-          subtitle: `Your ${formatDurationWords(timerTotal)} timer is done. Great job!`,
-        });
+        // The server scheduler records the finish for saved timers. Only ring
+        // locally if saving failed or the scheduler is unavailable.
+        if (schedulerActiveRef.current === false || !timerRecordIdRef.current) {
+          setRinging({
+            kind: "timer",
+            title: "Time's up!",
+            subtitle: `Your ${formatDurationWords(timerTotal)} timer is done. Great job!`,
+          });
+        }
         return;
       }
 
@@ -286,6 +345,14 @@ function TimeWorkspaceInner({
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
   }, [timerRunning, timerEndsAt, timerTotal]);
+
+  function stopRinging() {
+    const alertId = ringing?.alertId;
+    setRinging(null);
+    if (alertId) {
+      void dismissClockAlert(alertId).catch(() => undefined);
+    }
+  }
 
   // Soft two-tone beep while an alarm or timer is ringing. Audio may be
   // blocked until the page has been interacted with; the overlay still shows.
@@ -304,8 +371,10 @@ function TimeWorkspaceInner({
             .webkitAudioContext;
         if (!AudioCtor) return;
 
-        if (!audioContext) audioContext = new AudioCtor();
-        if (audioContext.state === "suspended") void audioContext.resume();
+        if (!audioContext || audioContext.state === "closed") audioContext = new AudioCtor();
+        if (audioContext.state === "suspended") {
+          void audioContext.resume().catch(() => undefined);
+        }
 
         const start = audioContext.currentTime;
         [0, 0.22].forEach((offset, index) => {
@@ -333,7 +402,9 @@ function TimeWorkspaceInner({
     return () => {
       stopped = true;
       window.clearInterval(id);
-      if (audioContext) void audioContext.close().catch(() => undefined);
+      if (audioContext && audioContext.state !== "closed") {
+        void audioContext.close().catch(() => undefined);
+      }
     };
   }, [ringing]);
 
@@ -745,7 +816,9 @@ function TimeWorkspaceInner({
             </div>
 
             <p className="mt-4 text-sm font-semibold text-white/65">
-              Timers and alarms ring while Graize is open in a tab.
+              Timers and alarms are tracked on the Graize server, so they keep
+              counting even when this tab is closed. Ringing plays here while
+              the page is open.
             </p>
           </div>
         </section>
@@ -900,8 +973,10 @@ function TimeWorkspaceInner({
                   </div>
                 </div>
                 <p className="mt-3 text-sm font-semibold leading-relaxed text-muted">
-                  The timer keeps going while you look at other pages. When it
-                  reaches zero, it beeps and shows a big Stop button!
+                  Saved timers run on the Graize server, so they keep going on
+                  other pages, after you close the tab, and can wake your
+                  agents. When the timer finishes it beeps and shows a big Stop
+                  button!
                 </p>
               </div>
             </section>
@@ -1340,7 +1415,7 @@ function TimeWorkspaceInner({
             </p>
             <button
               type="button"
-              onClick={() => setRinging(null)}
+              onClick={stopRinging}
               className="btn-primary mt-6 w-full py-4 text-base"
               autoFocus
             >

@@ -72,6 +72,16 @@ type AppShellProps = {
 
 export function AppShell({ profile, localMode, children }: AppShellProps) {
   const pathname = usePathname();
+  const isEditor = /^\/projects\/[^/]+$/.test(pathname);
+
+  if (isEditor) {
+    return (
+      <div className="min-h-dvh bg-[#dfe3e8] text-ink">
+        <AgentHeartbeat />
+        {children}
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-dvh bg-paper lg:grid lg:grid-cols-[264px_minmax(0,1fr)]">

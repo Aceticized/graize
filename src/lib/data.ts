@@ -25,14 +25,21 @@ import {
   localListProjectChatMessages,
   localListProjectChatSummaries,
 } from "@/lib/local/project-chat";
-import { localListProjectRuns } from "@/lib/local/projects";
+import {
+  localListProjectRuns,
+  localListTriggeredRunsSince,
+} from "@/lib/local/projects";
 import { localGetAlarms } from "@/lib/local/time";
 import {
   isMascotId,
   type AgentScripts,
   type MascotId,
 } from "@/lib/projects/blocks";
-import type { ProjectRunRecord, RunEvent } from "@/lib/projects/run-types";
+import type {
+  ProjectRunRecord,
+  RunEvent,
+  TriggeredRunInfo,
+} from "@/lib/projects/run-types";
 import {
   parseTriggerMap,
   parseTriggerStateMap,
@@ -849,4 +856,86 @@ export async function getRecentProjectRuns(
     tool_calls: Number(row.tool_calls ?? 0),
     created_at: String(row.created_at ?? ""),
   }));
+}
+
+/**
+ * Triggered runs created after `sinceIso`, used by the browser heartbeat to
+ * show toasts for runs that the server-side scheduler already completed.
+ */
+export async function getTriggeredRunsSince(
+  supabase: DbClient | null,
+  userId: string,
+  sinceIso: string,
+  limit = 10,
+): Promise<TriggeredRunInfo[]> {
+  if (isLocalBackend()) {
+    return localListTriggeredRunsSince(userId, sinceIso, limit);
+  }
+  if (!supabase) return [];
+
+  const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+  const { data, error } = await supabase
+    .from("project_runs")
+    .select("*")
+    .eq("mode", "trigger")
+    .gt("created_at", sinceIso)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(safeLimit);
+
+  if (error) {
+    console.error("Failed to load recent triggered runs:", error);
+    return [];
+  }
+  const rows = (data ?? []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) return [];
+
+  const projectIds = [
+    ...new Set(rows.map((row) => String(row.project_id ?? "")).filter(Boolean)),
+  ];
+  const agentIds = [
+    ...new Set(
+      rows
+        .map((row) => (typeof row.agent_id === "string" ? row.agent_id : ""))
+        .filter(Boolean),
+    ),
+  ];
+
+  const [projectsResult, agentsResult] = await Promise.all([
+    projectIds.length > 0
+      ? supabase.from("projects").select("id, title").in("id", projectIds)
+      : Promise.resolve({ data: [], error: null }),
+    agentIds.length > 0
+      ? supabase.from("project_agents").select("id, mascot").in("id", agentIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  const projectTitles = new Map<string, string>();
+  for (const row of (projectsResult.data ?? []) as Array<{ id: string; title: string }>) {
+    projectTitles.set(row.id, row.title);
+  }
+  const agentMascots = new Map<string, string>();
+  for (const row of (agentsResult.data ?? []) as Array<{ id: string; mascot: string }>) {
+    agentMascots.set(row.id, row.mascot);
+  }
+
+  return rows.map((row) => {
+    const rawMascot =
+      typeof row.agent_id === "string" ? agentMascots.get(row.agent_id) : undefined;
+    return {
+      runId: String(row.id),
+      projectId: String(row.project_id ?? ""),
+      projectTitle: projectTitles.get(String(row.project_id ?? "")) ?? "Project",
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+      agentName: String(row.agent_name ?? "Agent"),
+      agentMascot:
+        rawMascot && isMascotId(rawMascot) ? rawMascot : "pip",
+      triggerText: String(row.trigger_text ?? ""),
+      triggerKind: String(row.trigger_kind ?? "manual") as TriggerKind,
+      goalReached: Boolean(row.goal_reached),
+      summary: String(row.summary ?? ""),
+      events: Array.isArray(row.events) ? (row.events as RunEvent[]) : [],
+      toolCalls: Number(row.tool_calls ?? 0),
+    };
+  });
 }

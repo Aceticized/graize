@@ -100,3 +100,13 @@ export type TickAgentsResult = {
   triggerSpecs: AgentTriggerStatus[];
   error?: string;
 };
+
+export type TriggerUpdatesResult = {
+  ok: boolean;
+  /** Server timestamp to send back as `since` on the next poll. */
+  asOf: string;
+  /** Whether the persistent server-side scheduler loop is active. */
+  schedulerActive: boolean;
+  runs: TriggeredRunInfo[];
+  error?: string;
+};

@@ -4,7 +4,12 @@ import { notFound, redirect } from "next/navigation";
 import { ProjectWorkspace } from "@/components/projects/project-workspace";
 import { getAiKeyStatus } from "@/lib/ai-settings";
 import { requireProfile } from "@/lib/auth";
-import { getProjectDetail, getRecentProjectRuns } from "@/lib/data";
+import { getCurioKeyStatus } from "@/lib/curio-search";
+import {
+  getOwnProjectSummaries,
+  getProjectDetail,
+  getRecentProjectRuns,
+} from "@/lib/data";
 
 export const metadata: Metadata = {
   title: "Project studio",
@@ -26,9 +31,11 @@ export default async function ProjectEditorPage({ params }: ProjectEditorPagePro
     redirect(`/projects/${id}/view`);
   }
 
-  const [aiStatus, initialRuns] = await Promise.all([
+  const [aiStatus, curioStatus, initialRuns, projects] = await Promise.all([
     getAiKeyStatus(supabase, userId),
+    getCurioKeyStatus(supabase, userId),
     getRecentProjectRuns(supabase, id, userId, 6),
+    getOwnProjectSummaries(supabase, userId),
   ]);
 
   return (
@@ -48,6 +55,8 @@ export default async function ProjectEditorPage({ params }: ProjectEditorPagePro
         })),
       }}
       aiStatus={aiStatus}
+      curioStatus={curioStatus}
+      otherProjects={projects.map((item) => ({ id: item.id, title: item.title }))}
       initialRuns={initialRuns}
     />
   );

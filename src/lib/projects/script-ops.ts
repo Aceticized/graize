@@ -10,9 +10,9 @@ import {
 export type BodyBranch = "body" | "then" | "else";
 
 /**
- * Where a stack starts. `parentId === null` means the top-level script list
- * (which can only hold Start when / Stop when hats). Otherwise it points at a
- * Start when block, an If block, or a loop.
+ * Where a stack starts. `parentId === null` means the top-level workspace list
+ * (hats plus loose, unattached blocks). Otherwise it points at a Start when
+ * block, an If block, or a loop.
  */
 export type BodyTarget = {
   parentId: string | null;
@@ -175,7 +175,7 @@ export function insertBlockAt(
 ): AgentScripts {
   const container = getContainer(scripts, target.parentId, target.branch);
   if (!container) return scripts;
-  if (target.parentId === null && !isHatBlock(block)) return scripts;
+  // Loose blocks may sit at the top level; hats may only sit at the top level.
   if (target.parentId !== null && isHatBlock(block)) return scripts;
 
   const index = clampIndex(target.index, container.length);
@@ -262,7 +262,6 @@ export function moveBlockTo(
   if (isTargetInsideBlock(scripts, blockId, target)) return scripts;
 
   const movingHat = isHatBlock(location.block);
-  if (target.parentId === null && !movingHat) return scripts;
   if (target.parentId !== null && movingHat) return scripts;
 
   const sameContainer =

@@ -444,12 +444,44 @@ const MESSAGE_TOOLS: DeepSeekToolDef[] = [
   },
 ];
 
+const CURIO_TOOLS: DeepSeekToolDef[] = [
+  {
+    type: "function",
+    function: {
+      name: "curio_search",
+      description:
+        "Research the web with CurioSearch (powered by Tavily). Use it for current facts, explanations, definitions, homework research, or anything not stored in the owner's Calendar/Notes/Messages. Returns a short answer plus source results with titles, URLs, and snippets.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: str("A clear search question or keywords (1-400 characters)."),
+          max_results: {
+            type: "integer",
+            description: "How many source results to return (1-8, default 5).",
+          },
+          search_depth: {
+            type: "string",
+            enum: ["basic", "advanced"],
+            description: "basic is faster/default; advanced digs deeper when needed.",
+          },
+          include_answer: {
+            type: "boolean",
+            description: "Include CurioSearch's short synthesized answer (default true).",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+];
+
 const TOOL_GROUP: Record<string, ToolKey | "core"> = {};
 for (const item of CORE_TOOLS) TOOL_GROUP[item.function.name] = "core";
 for (const item of CALENDAR_TOOLS) TOOL_GROUP[item.function.name] = "calendar";
 for (const item of CLOCK_TOOLS) TOOL_GROUP[item.function.name] = "clock";
 for (const item of NOTES_TOOLS) TOOL_GROUP[item.function.name] = "notes";
 for (const item of MESSAGE_TOOLS) TOOL_GROUP[item.function.name] = "messages";
+for (const item of CURIO_TOOLS) TOOL_GROUP[item.function.name] = "curio";
 
 function toolsForEnabled(enabledTools: ToolKey[]): DeepSeekToolDef[] {
   const defs: DeepSeekToolDef[] = [...CORE_TOOLS];
@@ -457,6 +489,7 @@ function toolsForEnabled(enabledTools: ToolKey[]): DeepSeekToolDef[] {
   if (enabledTools.includes("clock")) defs.push(...CLOCK_TOOLS);
   if (enabledTools.includes("notes")) defs.push(...NOTES_TOOLS);
   if (enabledTools.includes("messages")) defs.push(...MESSAGE_TOOLS);
+  if (enabledTools.includes("curio")) defs.push(...CURIO_TOOLS);
   return defs;
 }
 
@@ -617,6 +650,10 @@ function toolActionLog(toolName: string, args: Record<string, unknown>, agentNam
       return `${agentName} is reading a private chat with ${title()}.`;
     case "messages_send_dm":
       return `${agentName} is sending a private message to ${title()}.`;
+    case "curio_search": {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      return `${agentName} is researching “${clipText(query || "a question", 80)}” with CurioSearch.`;
+    }
     default:
       return `${agentName} is using ${toolName}.`;
   }
@@ -1164,6 +1201,42 @@ async function executeTool(
         };
       }
 
+      case "curio_search": {
+        const query = requireText(args, "query", 400);
+        const maxResults = Math.max(
+          1,
+          Math.min(8, optionalInt(args, "max_results") ?? 5),
+        );
+        const depthRaw = optionalText(args, "search_depth", 20)?.toLowerCase();
+        const searchDepth = depthRaw === "advanced" ? "advanced" : "basic";
+        const includeAnswer = optionalBool(args, "include_answer", true);
+        const result = await toolbox.runCurioSearch({
+          query,
+          maxResults,
+          searchDepth,
+          includeAnswer,
+        });
+        return {
+          content: capToolOutput({
+            ok: true,
+            query: result.query,
+            answer: result.answer,
+            results: result.results.map((item) => ({
+              title: item.title,
+              url: item.url,
+              snippet: item.content,
+            })),
+          }),
+          observationLog: result.answer
+            ? `CurioSearch answered: “${clipText(result.answer, 220)}” (${result.results.length} source${result.results.length === 1 ? "" : "s"}).`
+            : `CurioSearch found ${result.results.length} source${result.results.length === 1 ? "" : "s"} for “${clipText(query, 80)}”.`,
+          observationStatus: "ok",
+          observationKind: "observation",
+          bubble: null,
+          usedTool: "curio",
+        };
+      }
+
       default:
         throw new AgentActionError(`Tool “${toolName}” is not available.`);
     }
@@ -1225,12 +1298,13 @@ COMMUNICATION — THERE IS NO "SAY" ACTION:
 - The Messages tool is separate: messages_* tools read and send private DMs between ${input.ownerName} and classmates. Use them when the goal asks you to message or read messages from a specific person.
 
 ENABLED API TOOLS: ${input.enabledTools.length > 0 ? toolLabelList(input.enabledTools) : "none"}.
-${disabled.length > 0 ? `DISABLED for this run: ${toolLabelList(disabled)}. Do not try to call disabled tools; if the goal truly needs one, message the project chat explaining which tool to enable, then call finish_task with goal_reached false.` : "All four API tool groups are enabled."}
+${disabled.length > 0 ? `DISABLED for this run: ${toolLabelList(disabled)}. Do not try to call disabled tools; if the goal truly needs one, message the project chat explaining which tool to enable, then call finish_task with goal_reached false.` : "All API tool groups are enabled."}
 - Tools are already initialized from the start; the Add tools block only switches them on or off. The project group chat tools and finish_task are always available.
 - Calendar tools manage real events and to-dos. Use ISO 8601 date-times with the local timezone offset from the context below.
 - Clock tools manage real daily alarms, persistent countdown timers, and saved stopwatches. Durations are in seconds.
 - Notes tools read and write real Markdown notes (headings, **bold**, *italic*, lists, checklists, quotes, tables, links, code blocks). Store proper Markdown in the content.
 - Messages tools manage real classmate DMs (list classmates/conversations, read a DM thread, send a DM). A person must share one of ${input.ownerName}'s classes.
+- CurioSearch (curio_search) researches the web and returns a short answer plus source results (title, URL, snippet). Use it for current facts, explanations, or research when asked; include source links when you report findings. If CurioSearch reports it isn't connected, tell the owner to add a Tavily key in Edit → API keys.
 - Always call a tool to do something; never pretend a tool succeeded. If a tool returns an error, read it and adapt or report it.
 
 CURRENT LOCAL CONTEXT (${input.timeZone}):

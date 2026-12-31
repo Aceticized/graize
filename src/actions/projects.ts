@@ -11,21 +11,37 @@ import {
 } from "@/lib/auth";
 import { resolveDeepSeekKey } from "@/lib/ai-settings";
 import { isLocalBackend } from "@/lib/backend";
-import { getProjectDetail } from "@/lib/data";
+import { getProjectDetail, getTriggeredRunsSince } from "@/lib/data";
 import {
   createAgentId,
   createStarterProjectScripts,
+  hashConditionText,
   isMascotId,
   MAX_AGENTS_PER_PROJECT,
   validateAgentScripts,
+  type AgentScripts,
+  type AnyBlock,
+  type Condition,
+  type StackBlock,
 } from "@/lib/projects/blocks";
+import { parseConditionWithDeepSeek } from "@/lib/projects/condition-parser";
+import {
+  friendlyDeepSeekError,
+  isDeepSeekAuthError,
+} from "@/lib/deepseek";
 import {
   executeManualProjectRun,
   friendlyTimeZoneOrServer,
   type StoredRunInput,
 } from "@/lib/projects/runtime";
-import type { ProjectRunResult, TickAgentsResult } from "@/lib/projects/run-types";
+import type {
+  ProjectRunResult,
+  TickAgentsResult,
+  TriggerUpdatesResult,
+} from "@/lib/projects/run-types";
+import { isServerSchedulerRunning } from "@/lib/projects/server-scheduler";
 import { runAgentTick } from "@/lib/projects/trigger-engine";
+import { rememberUserTimeZone } from "@/lib/user-preferences";
 import type {
   ActionResult,
   ProjectDraft,
@@ -39,6 +55,7 @@ import {
   localCreateProject,
   localCreateProjectRun,
   localDeleteProject,
+  localDuplicateProject,
   localSaveProject,
   localSetProjectPublished,
 } from "@/lib/local/projects";
@@ -62,6 +79,152 @@ const projectSchema = z.object({
 
 function projectMetaError(message: string): SaveProjectResult {
   return { ok: false, error: message };
+}
+
+type ConditionParser = (
+  text: string,
+) => Promise<Pick<Condition, "reporter" | "arg" | "op" | "value" | "description">>;
+
+async function resolveDraftConditions(
+  draft: ProjectDraft,
+  input: {
+    supabase: DbClient | null;
+    userId: string;
+    timeZone: string;
+  },
+): Promise<ProjectDraft> {
+  let parseCondition: ConditionParser | null = null;
+  let blockedError: string | null = null;
+
+  try {
+    const key = await resolveDeepSeekKey(input.supabase, input.userId);
+    if (key) {
+      parseCondition = (text) =>
+        parseConditionWithDeepSeek({
+          apiKey: key.apiKey,
+          text,
+          timeZone: input.timeZone,
+        });
+    }
+  } catch (error) {
+    console.error("Failed to resolve DeepSeek key for condition parsing:", error);
+  }
+
+  const cache = new Map<
+    string,
+    | { ok: true; parsed: Pick<Condition, "reporter" | "arg" | "op" | "value" | "description"> }
+    | { ok: false; message: string }
+  >();
+
+  async function resolveCondition(condition: Condition): Promise<Condition> {
+    const text = condition.text.trim() || "The check is true";
+    const hash = hashConditionText(text);
+    if (
+      condition.parseStatus === "ok" &&
+      condition.parsedHash === hash &&
+      condition.description
+    ) {
+      return { ...condition, text };
+    }
+
+    if (!parseCondition) {
+      return {
+        ...condition,
+        text,
+        parsedHash: hash,
+        parseStatus: "needs_key",
+        parseError: "Add a DeepSeek key so AI can understand this check.",
+      };
+    }
+    if (blockedError) {
+      return {
+        ...condition,
+        text,
+        parsedHash: hash,
+        parseStatus: "error",
+        parseError: blockedError,
+      };
+    }
+
+    let cached = cache.get(hash);
+    if (!cached) {
+      try {
+        const parsed = await parseCondition(text);
+        cached = { ok: true, parsed };
+      } catch (error) {
+        const message = friendlyDeepSeekError(error);
+        cached = { ok: false, message };
+        if (isDeepSeekAuthError(error)) blockedError = message;
+      }
+      cache.set(hash, cached);
+    }
+
+    if (cached.ok) {
+      return {
+        ...condition,
+        text,
+        ...cached.parsed,
+        parsedHash: hash,
+        parseStatus: "ok",
+        parseError: undefined,
+      };
+    }
+    return {
+      ...condition,
+      text,
+      parsedHash: hash,
+      parseStatus: "error",
+      parseError: cached.message,
+    };
+  }
+
+  function mapBlocks(blocks: StackBlock[]): Promise<StackBlock[]> {
+    return Promise.all(
+      blocks.map(async (block): Promise<StackBlock> => {
+        if (block.type === "if") {
+          return {
+            ...block,
+            condition: await resolveCondition(block.condition),
+            then: await mapBlocks(block.then),
+            else: await mapBlocks(block.else),
+          };
+        }
+        if (block.type === "repeat_until") {
+          return {
+            ...block,
+            condition: await resolveCondition(block.condition),
+            body: await mapBlocks(block.body),
+          };
+        }
+        if (block.type === "repeat" || block.type === "forever") {
+          return { ...block, body: await mapBlocks(block.body) };
+        }
+        return block;
+      }),
+    );
+  }
+
+  async function mapScripts(scripts: AgentScripts): Promise<AgentScripts> {
+    const result: AnyBlock[] = [];
+    for (const script of scripts) {
+      if (script.type === "start_when") {
+        result.push({ ...script, body: await mapBlocks(script.body) });
+      } else if (script.type === "stop_when") {
+        result.push(script);
+      } else {
+        const [mapped] = await mapBlocks([script]);
+        if (mapped) result.push(mapped);
+      }
+    }
+    return result as AgentScripts;
+  }
+
+  const agents: ProjectDraft["agents"] = [];
+  for (const agent of draft.agents) {
+    agents.push({ ...agent, scripts: await mapScripts(agent.scripts) });
+  }
+
+  return { ...draft, agents };
 }
 
 function revalidateProjectPaths(projectId: string) {
@@ -276,12 +439,17 @@ export async function saveProject(
 
   if (isLocalBackend()) {
     const userId = await requireLocalUserId();
+    const resolvedDraft = await resolveDraftConditions(draft, {
+      supabase: null,
+      userId,
+      timeZone,
+    });
     try {
       const saved = await localSaveProject(
         userId,
         projectId,
-        { title: draft.title, description: draft.description },
-        draft.agents,
+        { title: resolvedDraft.title, description: resolvedDraft.description },
+        resolvedDraft.agents,
       );
       if (!saved) return projectMetaError("That project couldn't be found, or it isn't yours.");
     } catch (error) {
@@ -297,16 +465,21 @@ export async function saveProject(
       timeZone,
     });
     revalidateProjectPaths(projectId);
-    return { ok: true, saved: draft, updatedAt, triggerSpecs };
+    return { ok: true, saved: resolvedDraft, updatedAt, triggerSpecs };
   }
 
   if (!hasSupabaseEnv()) return projectMetaError(SUPABASE_SETUP_MESSAGE);
 
   const { supabase, userId } = await getActionUser();
+  const resolvedDraft = await resolveDraftConditions(draft, {
+    supabase,
+    userId,
+    timeZone,
+  });
 
   const { data: projectRow, error: projectError } = await supabase
     .from("projects")
-    .update({ title: draft.title, description: draft.description })
+    .update({ title: resolvedDraft.title, description: resolvedDraft.description })
     .eq("id", projectId)
     .eq("owner_id", userId)
     .select("id")
@@ -330,7 +503,7 @@ export async function saveProject(
   const existingIds = new Set(
     ((existingRows ?? []) as Array<{ id: string }>).map((row) => row.id),
   );
-  const incomingIds = new Set(draft.agents.map((agent) => agent.id));
+  const incomingIds = new Set(resolvedDraft.agents.map((agent) => agent.id));
   const removedIds = [...existingIds].filter((id) => !incomingIds.has(id));
 
   if (removedIds.length > 0) {
@@ -345,8 +518,8 @@ export async function saveProject(
     }
   }
 
-  for (let index = 0; index < draft.agents.length; index += 1) {
-    const agent = draft.agents[index];
+  for (let index = 0; index < resolvedDraft.agents.length; index += 1) {
+    const agent = resolvedDraft.agents[index];
     const payload = {
       name: agent.name,
       mascot: agent.mascot,
@@ -390,7 +563,7 @@ export async function saveProject(
     timeZone,
   });
   revalidateProjectPaths(projectId);
-  return { ok: true, saved: draft, updatedAt, triggerSpecs };
+  return { ok: true, saved: resolvedDraft, updatedAt, triggerSpecs };
 }
 
 async function parseTriggersSafely(input: {
@@ -401,6 +574,7 @@ async function parseTriggersSafely(input: {
   timeZone: string;
 }) {
   try {
+    await rememberUserTimeZone(input.supabase, input.userId, input.timeZone);
     const key = await resolveDeepSeekKey(input.supabase, input.userId);
     const tick = await runAgentTick({
       supabase: input.supabase,
@@ -473,6 +647,101 @@ export async function setProjectPublished(
   const row = data as { published: boolean; published_at: string | null };
   revalidateProjectPaths(projectId);
   return { ok: true, published: row.published, publishedAt: row.published_at };
+}
+
+// ============================================================
+// Duplicate (File -> Save a copy)
+// ============================================================
+
+export async function duplicateProject(
+  projectId: string,
+): Promise<{ ok: boolean; projectId?: string; error?: string }> {
+  if (typeof projectId !== "string" || !UUID_REGEX.test(projectId)) {
+    return { ok: false, error: "That project couldn't be found." };
+  }
+
+  if (isLocalBackend()) {
+    const userId = await requireLocalUserId();
+    try {
+      const newId = await localDuplicateProject(userId, projectId);
+      if (!newId) {
+        return { ok: false, error: "That project couldn't be found, or it isn't yours." };
+      }
+      revalidateProjectPaths(newId);
+      return { ok: true, projectId: newId };
+    } catch (error) {
+      console.error("[graize-local] Failed to duplicate project:", error);
+      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+    }
+  }
+
+  if (!hasSupabaseEnv()) return { ok: false, error: SUPABASE_SETUP_MESSAGE };
+  const { supabase, userId } = await getActionUser();
+  try {
+    const { data: projectData, error: projectError } = await supabase
+      .from("projects")
+      .select("title, description")
+      .eq("id", projectId)
+      .eq("owner_id", userId)
+      .maybeSingle();
+    if (projectError || !projectData) {
+      return { ok: false, error: "That project couldn't be found, or it isn't yours." };
+    }
+    const source = projectData as { title: string; description: string };
+    const { data: agentsData, error: agentsError } = await supabase
+      .from("project_agents")
+      .select("name, mascot, scripts, sort_order")
+      .eq("project_id", projectId)
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: true });
+    if (agentsError) {
+      console.error("Failed to read project agents for duplicate:", agentsError);
+      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+    }
+    const { data: newProject, error: insertError } = await supabase
+      .from("projects")
+      .insert({
+        owner_id: userId,
+        title: `${source.title} copy`.slice(0, 80),
+        description: source.description,
+      })
+      .select("id")
+      .single();
+    if (insertError || !newProject) {
+      console.error("Failed to create duplicated project:", insertError);
+      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+    }
+    const newId = String((newProject as { id: string }).id);
+    const agents = (agentsData ?? []) as Array<{
+      name: string;
+      mascot: string;
+      scripts: unknown;
+      sort_order: number;
+    }>;
+    for (let index = 0; index < agents.length; index += 1) {
+      const agent = agents[index];
+      const { error: agentError } = await supabase.from("project_agents").insert({
+        id: createAgentId(),
+        project_id: newId,
+        name: agent.name,
+        mascot: agent.mascot,
+        scripts: Array.isArray(agent.scripts) ? agent.scripts : [],
+        trigger_specs: {},
+        trigger_state: {},
+        sort_order: index,
+      });
+      if (agentError) {
+        console.error("Failed to copy project agent:", agentError);
+        await supabase.from("projects").delete().eq("id", newId).eq("owner_id", userId);
+        return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+      }
+    }
+    revalidateProjectPaths(newId);
+    return { ok: true, projectId: newId };
+  } catch (error) {
+    console.error("Failed to duplicate project:", error);
+    return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+  }
 }
 
 // ============================================================
@@ -618,6 +887,7 @@ export async function runProject(
 
   try {
     const timeZone = friendlyTimeZoneOrServer(options?.timeZone);
+    await rememberUserTimeZone(supabase, userId, timeZone);
     const { result, storedRuns } = await executeManualProjectRun({
       supabase,
       userId,
@@ -682,11 +952,13 @@ export async function tickAgentTriggers(input?: {
     typeof input?.projectId === "string" && UUID_REGEX.test(input.projectId)
       ? input.projectId
       : undefined;
+  const timeZone = friendlyTimeZoneOrServer(input?.timeZone);
 
   try {
+    await rememberUserTimeZone(context.supabase, context.userId, timeZone);
     const key = await resolveDeepSeekKey(context.supabase, context.userId);
     if (!key) {
-      // Heartbeat stays quiet until a key is added; the editor calls
+      // A key is needed to parse/evaluate automatic triggers; the editor calls
       // refreshProjectTriggers so it can still show "needs key" states.
       return emptyTick();
     }
@@ -694,7 +966,7 @@ export async function tickAgentTriggers(input?: {
       supabase: context.supabase,
       userId: context.userId,
       ownerName: context.profile?.name ?? "",
-      timeZone: friendlyTimeZoneOrServer(input?.timeZone),
+      timeZone,
       apiKey: key.apiKey,
       projectFilter: projectId,
       parseOnly: false,
@@ -731,13 +1003,15 @@ export async function refreshProjectTriggers(
   if (!context.userId) {
     return { ok: false, error: "You need to be signed in." };
   }
+  const timeZone = friendlyTimeZoneOrServer(rawTimeZone);
   try {
+    await rememberUserTimeZone(context.supabase, context.userId, timeZone);
     const key = await resolveDeepSeekKey(context.supabase, context.userId);
     const { result } = await runAgentTick({
       supabase: context.supabase,
       userId: context.userId,
       ownerName: context.profile?.name ?? "",
-      timeZone: friendlyTimeZoneOrServer(rawTimeZone),
+      timeZone,
       apiKey: key?.apiKey ?? null,
       projectFilter: projectId,
       parseOnly: true,
@@ -749,6 +1023,52 @@ export async function refreshProjectTriggers(
     return {
       ok: false,
       error: "The AI couldn't read the triggers right now. Please try again.",
+    };
+  }
+}
+
+/**
+ * Lightweight poll used by the signed-in shell. It returns triggered runs that
+ * were completed by the server-side scheduler since the previous poll so the
+ * browser can still show "agent ran" toasts without running heartbeat ticks.
+ */
+export async function fetchTriggerUpdates(
+  rawSince?: unknown,
+): Promise<TriggerUpdatesResult> {
+  const asOf = new Date().toISOString();
+  const schedulerActive = isServerSchedulerRunning();
+  const context = await getAuthContext();
+  if (!context.userId) {
+    return {
+      ok: false,
+      asOf,
+      schedulerActive,
+      runs: [],
+      error: "You need to be signed in.",
+    };
+  }
+
+  const since =
+    typeof rawSince === "string" && !Number.isNaN(Date.parse(rawSince))
+      ? rawSince
+      : new Date(Date.parse(asOf) - 15_000).toISOString();
+
+  try {
+    const runs = await getTriggeredRunsSince(
+      context.supabase,
+      context.userId,
+      since,
+      8,
+    );
+    return { ok: true, asOf, schedulerActive, runs };
+  } catch (error) {
+    console.error("fetchTriggerUpdates failed:", error);
+    return {
+      ok: false,
+      asOf,
+      schedulerActive,
+      runs: [],
+      error: "Couldn't load trigger updates right now.",
     };
   }
 }

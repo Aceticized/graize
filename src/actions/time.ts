@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
-import { getActionUser, requireLocalUserId } from "@/lib/auth";
+import { getActionUser, getAuthContext, requireLocalUserId } from "@/lib/auth";
 import { isLocalBackend } from "@/lib/backend";
 import type {
   ActionResult,
@@ -18,11 +18,23 @@ import {
   type StopwatchAction,
 } from "@/lib/local/clock-extra";
 import {
+  localDismissClockAlert,
+  localListPendingClockAlerts,
+} from "@/lib/local/notifications";
+import {
   localCreateAlarm,
   localDeleteAlarm,
   localSetAlarmEnabled,
 } from "@/lib/local/time";
-import type { Alarm, AlarmInput, CountdownTimer, Stopwatch } from "@/lib/types";
+import { isServerSchedulerRunning } from "@/lib/projects/server-scheduler";
+import type {
+  Alarm,
+  AlarmInput,
+  ClockAlert,
+  ClockAlertKind,
+  CountdownTimer,
+  Stopwatch,
+} from "@/lib/types";
 import { hasSupabaseEnv, SUPABASE_SETUP_MESSAGE } from "@/lib/supabase/env";
 
 const UUID_REGEX =
@@ -371,4 +383,103 @@ export async function controlStopwatch(
     ? stopwatch.accumulated_ms + Math.max(0, nowMs - Date.parse(stopwatch.started_at))
     : stopwatch.accumulated_ms;
   return { stopwatch, elapsedMs };
+}
+
+// ============================================================
+// Server-generated clock alerts (alarms + finished timers)
+// ============================================================
+
+export type ClockAlertsResult = {
+  ok: boolean;
+  alerts: ClockAlert[];
+  schedulerActive: boolean;
+  error?: string;
+};
+
+function mapSupabaseClockAlert(row: Record<string, unknown>): ClockAlert {
+  const kind: ClockAlertKind =
+    row.kind === "alarm_ring" ? "alarm_ring" : "timer_finished";
+  const data =
+    typeof row.data === "object" && row.data !== null && !Array.isArray(row.data)
+      ? (row.data as Record<string, unknown>)
+      : {};
+  return {
+    id: String(row.id),
+    kind,
+    title: String(row.title ?? ""),
+    body: String(row.body ?? ""),
+    data,
+    created_at: String(row.created_at ?? ""),
+  };
+}
+
+/** Pending alarm/timer alerts created by the server scheduler. */
+export async function fetchPendingClockAlerts(): Promise<ClockAlertsResult> {
+  const schedulerActive = isServerSchedulerRunning();
+  const context = await getAuthContext();
+  if (!context.userId) {
+    return { ok: false, alerts: [], schedulerActive, error: "You need to be signed in." };
+  }
+
+  try {
+    if (isLocalBackend()) {
+      const alerts = await localListPendingClockAlerts(context.userId);
+      return { ok: true, alerts, schedulerActive };
+    }
+    if (!context.supabase) {
+      return { ok: false, alerts: [], schedulerActive };
+    }
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { data, error } = await context.supabase
+      .from("user_notifications")
+      .select("id, kind, title, body, data, created_at")
+      .eq("user_id", context.userId)
+      .is("read_at", null)
+      .in("kind", ["alarm_ring", "timer_finished"])
+      .gt("created_at", cutoff)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(5);
+    if (error) {
+      console.error("Failed to load clock alerts:", error);
+      return { ok: false, alerts: [], schedulerActive };
+    }
+    return {
+      ok: true,
+      alerts: ((data ?? []) as Array<Record<string, unknown>>).map(mapSupabaseClockAlert),
+      schedulerActive,
+    };
+  } catch (error) {
+    console.error("fetchPendingClockAlerts failed:", error);
+    return { ok: false, alerts: [], schedulerActive };
+  }
+}
+
+export async function dismissClockAlert(alertId: string): Promise<ActionResult> {
+  if (typeof alertId !== "string" || !UUID_REGEX.test(alertId)) {
+    return { error: "That alert couldn't be found." };
+  }
+  const context = await getAuthContext();
+  if (!context.userId) return { error: "You need to be signed in." };
+
+  try {
+    if (isLocalBackend()) {
+      await localDismissClockAlert(context.userId, alertId);
+      return {};
+    }
+    if (!context.supabase) return { error: SUPABASE_SETUP_MESSAGE };
+    const { error } = await context.supabase
+      .from("user_notifications")
+      .update({ read_at: new Date().toISOString() })
+      .eq("id", alertId)
+      .eq("user_id", context.userId);
+    if (error) {
+      console.error("Failed to dismiss clock alert:", error);
+      return { error: "We couldn't dismiss that alert." };
+    }
+    return {};
+  } catch (error) {
+    console.error("dismissClockAlert failed:", error);
+    return { error: "We couldn't dismiss that alert." };
+  }
 }

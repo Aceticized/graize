@@ -9,12 +9,13 @@ import {
   X,
 } from "lucide-react";
 
-import { tickAgentTriggers } from "@/actions/projects";
+import { fetchTriggerUpdates, tickAgentTriggers } from "@/actions/projects";
+import { syncClientTimeZone } from "@/actions/preferences";
 import { AgentMascot } from "@/components/projects/agent-mascot";
 import type { TriggeredRunInfo } from "@/lib/projects/run-types";
 import { isMascotId } from "@/lib/projects/blocks";
 
-const HEARTBEAT_MS = 15_000;
+const POLL_MS = 5_000;
 
 function clientTimeZone(): string {
   try {
@@ -25,44 +26,64 @@ function clientTimeZone(): string {
 }
 
 /**
- * While a signed-in tab is open, checks agent triggers every ~15 seconds.
- * Triggered agents post their work in the project group chat, and a small
- * toast lets the owner jump there.
+ * Automatic agent triggers now run in the Node.js server process (see
+ * `server-scheduler.ts`), so they keep working with every tab closed. This
+ * small signed-in helper remembers the browser's timezone for the server and
+ * polls for runs the scheduler already completed so it can show the same
+ * "agent ran" toasts. If the server scheduler is unavailable (for example an
+ * ephemeral serverless deployment), it falls back to the old in-tab tick.
  */
 export function AgentHeartbeat() {
   const [toasts, setToasts] = useState<TriggeredRunInfo[]>([]);
   const inFlight = useRef(false);
   const mounted = useRef(true);
+  const sinceRef = useRef<string | null>(null);
 
   useEffect(() => {
     mounted.current = true;
+    const timeZone = clientTimeZone();
     let timer: ReturnType<typeof setInterval> | null = null;
 
-    async function check() {
+    void syncClientTimeZone(timeZone).catch(() => undefined);
+
+    function pushRuns(runs: TriggeredRunInfo[]) {
+      if (runs.length === 0) return;
+      setToasts((previous) => {
+        const seen = new Set(previous.map((toast) => toast.runId));
+        const fresh = runs.filter((run) => !seen.has(run.runId));
+        return [...fresh, ...previous].slice(0, 3);
+      });
+    }
+
+    async function poll() {
       if (inFlight.current || document.visibilityState === "hidden") return;
       inFlight.current = true;
       try {
-        const result = await tickAgentTriggers({ timeZone: clientTimeZone() });
-        if (!mounted.current || !result.runs || result.runs.length === 0) return;
-        setToasts((previous) => {
-          const seen = new Set(previous.map((toast) => toast.runId));
-          const fresh = result.runs.filter((run) => !seen.has(run.runId));
-          return [...fresh, ...previous].slice(0, 3);
-        });
+        const update = await fetchTriggerUpdates(sinceRef.current ?? undefined);
+        if (update.asOf) sinceRef.current = update.asOf;
+        if (!mounted.current) return;
+        pushRuns(update.runs);
+
+        if (!update.schedulerActive) {
+          // Fallback only: the persistent server loop is the primary path.
+          const result = await tickAgentTriggers({ timeZone });
+          if (!mounted.current) return;
+          pushRuns(result.runs ?? []);
+        }
       } catch {
-        // Heartbeat is best-effort; the next tick will try again.
+        // Polling is best-effort; the next poll will try again.
       } finally {
         inFlight.current = false;
       }
     }
 
-    void check();
+    void poll();
     timer = setInterval(() => {
-      void check();
-    }, HEARTBEAT_MS);
+      void poll();
+    }, POLL_MS);
 
     function handleVisibility() {
-      if (document.visibilityState === "visible") void check();
+      if (document.visibilityState === "visible") void poll();
     }
     document.addEventListener("visibilitychange", handleVisibility);
 

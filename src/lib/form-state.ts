@@ -129,6 +129,19 @@ export type SaveAiKeyResult = {
   error?: string;
 };
 
+export type CurioKeyStatus = {
+  configured: boolean;
+  source: "account" | "server" | null;
+  keyHint: string | null;
+  providerLabel: string;
+};
+
+export type SaveCurioKeyResult = {
+  ok: boolean;
+  status?: CurioKeyStatus;
+  error?: string;
+};
+
 export type RefreshTriggersResult = {
   ok: boolean;
   triggerSpecs?: AgentTriggerStatus[];

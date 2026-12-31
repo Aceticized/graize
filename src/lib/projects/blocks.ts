@@ -39,7 +39,7 @@ export const MASCOTS: Record<
   fox: { id: "fox", label: "Fox", color: "#FFA63D", softColor: "#FFEFD6" },
 };
 
-export const TOOL_KEYS = ["calendar", "messages", "notes", "clock"] as const;
+export const TOOL_KEYS = ["calendar", "messages", "notes", "clock", "curio"] as const;
 export type ToolKey = (typeof TOOL_KEYS)[number];
 
 export const TOOLS: Record<
@@ -65,6 +65,11 @@ export const TOOLS: Record<
     key: "clock",
     label: "Clock",
     blurb: "Timers, stopwatches, and alarms for the AI step",
+  },
+  curio: {
+    key: "curio",
+    label: "CurioSearch",
+    blurb: "Research the web with CurioSearch during the AI step",
   },
 };
 
@@ -202,6 +207,7 @@ export const REPORTERS_BY_TOOL: Record<ToolKey, ReporterType[]> = {
   messages: ["message_last_any", "message_last_from", "classmates_count"],
   notes: ["notes_count", "note_content"],
   clock: ["clock_time", "alarms_count"],
+  curio: [],
 };
 
 export type BlockCategory =
@@ -279,12 +285,52 @@ export const CATEGORY_STYLE: Record<
 // Block types
 // ============================================================
 
+export type ConditionParseStatus = "ok" | "unparsed" | "needs_key" | "error";
+
 export type Condition = {
+  /** Natural-language check written by the kid. DeepSeek parses this. */
+  text: string;
+  /** Parsed runtime shape used by the deterministic harness. */
   reporter: ReporterType;
   arg: string;
   op: CompareOp;
   value: string;
+  /** Friendly explanation of what DeepSeek understood. */
+  description?: string;
+  parsedHash?: string;
+  parseStatus?: ConditionParseStatus;
+  parseError?: string;
 };
+
+/** Turn an old structured condition into readable text for the semantic UI. */
+export function conditionTextFromParts(condition: {
+  reporter: ReporterType;
+  arg: string;
+  op: CompareOp;
+  value: string;
+}): string {
+  const meta = REPORTERS[condition.reporter];
+  const left = meta.needsArg
+    ? `${meta.label} ${condition.arg ? `"${condition.arg}"` : `"${meta.argPlaceholder ?? "detail"}"`}`
+    : meta.label;
+  const op = COMPARE_OPS[condition.op];
+  if (!op.needsValue) return `${left} ${op.label}`;
+  return `${left} ${op.label} "${condition.value || "…"}"`;
+}
+
+export function normalizeConditionText(condition: Condition): string {
+  return condition.text.trim();
+}
+
+export function hashConditionText(text: string): string {
+  const normalized = text.trim().toLowerCase().replace(/\s+/g, " ");
+  let hash = 2166136261;
+  for (let index = 0; index < normalized.length; index += 1) {
+    hash ^= normalized.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
 
 export type UseToolsBlock = { id: string; type: "use_tools"; tools: ToolKey[] };
 export type RunAiBlock = { id: string; type: "run_ai" };
@@ -400,7 +446,8 @@ export type StartWhenBlock = {
 };
 export type StopWhenBlock = { id: string; type: "stop_when"; goal: string };
 export type ScriptBlock = StartWhenBlock | StopWhenBlock;
-export type AgentScripts = ScriptBlock[];
+/** Root list can contain hats plus loose (unattached, non-running) blocks. */
+export type AgentScripts = Array<ScriptBlock | StackBlock>;
 export type AnyBlock = ScriptBlock | StackBlock;
 export type BlockType = AnyBlock["type"];
 export type ControlBlock = IfBlock | RepeatBlock | RepeatUntilBlock | ForeverBlock;
@@ -507,7 +554,7 @@ export const PALETTE_ITEMS: Record<BlockCategory, PaletteDef[]> = {
   tools: [
     {
       kind: "use_tools",
-      label: "Add tools from [Calendar] [Messages] [Notes] [Clock]",
+      label: "Add tools from [Calendar] [Messages] [Notes] [Clock] [CurioSearch]",
       hint: "Picks which APIs the AI step may call",
     },
   ],
@@ -523,9 +570,17 @@ export const PALETTE_ITEMS: Record<BlockCategory, PaletteDef[]> = {
     { kind: "stop_agent", label: "Finish up and reach my goal", hint: "Ends the harness and skips the AI step" },
   ],
   control: [
-    { kind: "if", label: "If [check] then … else …" },
+    {
+      kind: "if",
+      label: "If [plain-English check] then … else …",
+      hint: "Write checks like “if I have unfinished to-dos” — AI understands them",
+    },
     { kind: "repeat", label: "Repeat [3] times" },
-    { kind: "repeat_until", label: "Repeat until [check]" },
+    {
+      kind: "repeat_until",
+      label: "Repeat until [plain-English check]",
+      hint: "Loops until your plain-English check is true",
+    },
     { kind: "forever", label: "Forever" },
   ],
   calendar: [
@@ -585,10 +640,13 @@ export function defaultUseTools(): ToolKey[] {
 
 export function defaultCondition(): Condition {
   return {
+    text: "I have unfinished to-dos",
     reporter: "calendar_todo_count",
     arg: "",
     op: "greater_than",
     value: "0",
+    description: "You have unfinished to-dos.",
+    parseStatus: "unparsed",
   };
 }
 
@@ -644,10 +702,13 @@ export function createBlock(kind: PaletteKind): AnyBlock {
         id: createBlockId(),
         type: "repeat_until",
         condition: {
+          text: "I have more than 2 notes",
           reporter: "notes_count",
           arg: "",
           op: "greater_than",
           value: "2",
+          description: "You have more than 2 notes.",
+          parseStatus: "unparsed",
         },
         body: [],
       };
@@ -819,6 +880,8 @@ export function describeReporter(type: ReporterType, arg = ""): string {
 }
 
 export function describeCondition(condition: Condition): string {
+  const text = condition.text?.trim();
+  if (text) return text;
   const left = describeReporter(condition.reporter, condition.arg);
   const op = COMPARE_OPS[condition.op];
   if (!op.needsValue) return `${left} ${op.label}`;
@@ -940,7 +1003,7 @@ function readTools(raw: Record<string, unknown>): ToolKey[] {
   const picked = new Set<ToolKey>();
   for (const item of value) {
     if (typeof item !== "string" || !(TOOL_KEYS as readonly string[]).includes(item)) {
-      fail("Add tools can only use Calendar, Messages, Notes, and Clock.");
+      fail("Add tools can only use Calendar, Messages, Notes, Clock, and CurioSearch.");
     }
     picked.add(item as ToolKey);
   }
@@ -955,20 +1018,20 @@ function parseCondition(raw: unknown): Condition {
     typeof reporter !== "string" ||
     !(REPORTER_KEYS as readonly string[]).includes(reporter)
   ) {
-    fail("Pick a pill (reporter) for the check.");
+    fail("This check doesn't have a valid parsed meaning yet.");
   }
   const reporterType = reporter as ReporterType;
   const meta = REPORTERS[reporterType];
   const op = raw.op;
   if (typeof op !== "string" || !(op in COMPARE_OPS)) {
-    fail("Pick a way to compare in the check.");
+    fail("This check doesn't have a valid comparison yet.");
   }
   const opType = op as CompareOp;
 
   let arg = typeof raw.arg === "string" ? raw.arg.trim() : "";
-  if (arg.length > 80) fail("The pill's detail must be 80 characters or fewer.");
+  if (arg.length > 80) fail("The check detail must be 80 characters or fewer.");
   if (meta.needsArg && !arg) {
-    fail(`Fill in "${meta.argPlaceholder ?? "detail"}" inside the pill check.`);
+    fail(`Fill in "${meta.argPlaceholder ?? "detail"}" for this check.`);
   }
   if (!meta.needsArg) arg = "";
 
@@ -981,7 +1044,46 @@ function parseCondition(raw: unknown): Condition {
     value = "";
   }
 
-  return { reporter: reporterType, arg, op: opType, value };
+  const rawText = typeof raw.text === "string" ? raw.text.trim() : "";
+  if (rawText.length > 300) {
+    fail("If checks must be 300 characters or fewer.");
+  }
+  const text =
+    rawText ||
+    conditionTextFromParts({ reporter: reporterType, arg, op: opType, value });
+  const description =
+    typeof raw.description === "string" && raw.description.trim()
+      ? raw.description.trim().slice(0, 400)
+      : undefined;
+  const parsedHash =
+    typeof raw.parsedHash === "string" && raw.parsedHash.trim()
+      ? raw.parsedHash.trim().slice(0, 80)
+      : undefined;
+  const parseStatus: ConditionParseStatus | undefined =
+    raw.parseStatus === "ok" ||
+    raw.parseStatus === "unparsed" ||
+    raw.parseStatus === "needs_key" ||
+    raw.parseStatus === "error"
+      ? raw.parseStatus
+      : rawText
+        ? "unparsed"
+        : undefined;
+  const parseError =
+    typeof raw.parseError === "string" && raw.parseError.trim()
+      ? raw.parseError.trim().slice(0, 400)
+      : undefined;
+
+  return {
+    text,
+    reporter: reporterType,
+    arg,
+    op: opType,
+    value,
+    ...(description ? { description } : {}),
+    ...(parsedHash ? { parsedHash } : {}),
+    ...(parseStatus ? { parseStatus } : {}),
+    ...(parseError ? { parseError } : {}),
+  };
 }
 
 type ParseState = { seen: Set<string>; count: number };
@@ -1117,8 +1219,8 @@ export function validateAgentScripts(raw: unknown): ScriptsValidation {
     if (raw.length < 2) {
       fail("Every agent needs at least one Start when block and one Stop when block.");
     }
-    if (raw.length > MAX_START_TRIGGERS_PER_AGENT + 1) {
-      fail(`An agent can have up to ${MAX_START_TRIGGERS_PER_AGENT} Start when blocks and one Stop when block.`);
+    if (raw.length > MAX_BLOCKS_PER_AGENT) {
+      fail(`This agent has too many blocks (the limit is ${MAX_BLOCKS_PER_AGENT}).`);
     }
 
     const seen = new Set<string>();
@@ -1152,10 +1254,10 @@ export function validateAgentScripts(raw: unknown): ScriptsValidation {
           type: "stop_when",
           goal: readText(item, "goal", "Stop when goal", MAX_GOAL_LENGTH),
         });
-      } else if (item.type === "say") {
-        fail("The Say block was removed. Use “Message my project chat” for a real message.");
       } else {
-        fail("Only Start when and Stop when blocks can sit at the top of the scripts.");
+        // Loose (unattached) working blocks are allowed at the top level, just
+        // like Scratch: they stay in the workspace but don't run.
+        scripts.push(parseBlock(item, 1, state));
       }
     }
 

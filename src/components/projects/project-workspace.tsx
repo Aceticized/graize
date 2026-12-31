@@ -1,15 +1,26 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   Bot,
+  ChevronDown,
   CircleAlert,
   CircleCheck,
+  Copy,
   Eye,
+  FileText,
   Flag,
+  FolderOpen,
   Globe,
   Info,
   KeyRound,
@@ -19,6 +30,8 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
+  Settings,
   SkipForward,
   Sparkles,
   Trash2,
@@ -29,6 +42,7 @@ import {
 } from "lucide-react";
 
 import {
+  duplicateProject,
   refreshProjectTriggers,
   runProject,
   saveProject,
@@ -40,7 +54,7 @@ import { AiKeyDialog } from "@/components/projects/ai-key-dialog";
 import { BlockPalette } from "@/components/projects/block-palette";
 import { OfficeStage } from "@/components/projects/office-stage";
 import { ScriptEditor } from "@/components/projects/script-editor";
-import type { AiKeyStatus } from "@/lib/form-state";
+import type { AiKeyStatus, CurioKeyStatus } from "@/lib/form-state";
 import {
   countAgentBlocks,
   countScriptsByType,
@@ -49,19 +63,18 @@ import {
   createDefaultAgentScripts,
   createStartBlock,
   enabledToolsForStart,
+  isHatBlock,
   MASCOT_IDS,
   MASCOTS,
   MAX_AGENTS_PER_PROJECT,
   MAX_BLOCKS_PER_AGENT,
   MAX_START_TRIGGERS_PER_AGENT,
   PALETTE_KINDS,
-  REPORTERS,
   type AgentScripts,
   type AnyBlock,
   type BlockCategory,
   type MascotId,
   type PaletteKind,
-  type ReporterType,
   type StartWhenBlock,
 } from "@/lib/projects/blocks";
 import {
@@ -271,12 +284,43 @@ function resultFromTriggeredRuns(runs: TriggeredRunInfo[]): ProjectRunResult {
 type ProjectWorkspaceProps = {
   project: ProjectWorkspaceData;
   aiStatus: AiKeyStatus;
+  curioStatus: CurioKeyStatus;
+  otherProjects?: Array<{ id: string; title: string }>;
   initialRuns?: ProjectRunRecord[];
+};
+
+type DragOutline = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+type ActiveDrag = {
+  payload: BlockDragPayload;
+  x: number;
+  y: number;
+  startX: number;
+  startY: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+  html: string;
+  moved: boolean;
+  pointerId: number;
+};
+
+type DragTargetPreview = {
+  target: BodyTarget;
+  outline: DragOutline;
 };
 
 export function ProjectWorkspace({
   project,
   aiStatus: initialAiStatus,
+  curioStatus: initialCurioStatus,
+  otherProjects = [],
   initialRuns = [],
 }: ProjectWorkspaceProps) {
   const router = useRouter();
@@ -297,7 +341,14 @@ export function ProjectWorkspace({
     draftSnapshot(project.title, project.description, project.agents),
   );
   const [aiStatus, setAiStatus] = useState<AiKeyStatus>(initialAiStatus);
+  const [curioStatus, setCurioStatus] = useState<CurioKeyStatus>(initialCurioStatus);
   const [keyDialogOpen, setKeyDialogOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"file" | "edit" | null>(null);
+  const [duplicating, setDuplicating] = useState(false);
+  const [officeWidth, setOfficeWidth] = useState(340);
+  const [paletteWidth, setPaletteWidth] = useState(250);
+  const [activeDrag, setActiveDrag] = useState<ActiveDrag | null>(null);
+  const [dragTargetPreview, setDragTargetPreview] = useState<DragTargetPreview | null>(null);
 
   const [selectedAgentId, setSelectedAgentId] = useState(
     project.agents[0]?.id ?? "",
@@ -327,7 +378,12 @@ export function ProjectWorkspace({
   const [runningBlockId, setRunningBlockId] = useState<string | null>(null);
 
   const logRef = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const selectedAgentIdRef = useRef(selectedAgentId);
+  const activeDragRef = useRef<ActiveDrag | null>(null);
+  const dragTargetRef = useRef<DragTargetPreview | null>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const suppressPaletteClickRef = useRef(0);
 
   const dirty = draftSnapshot(title, description, agents) !== savedSnapshot;
   const activeAgent =
@@ -337,6 +393,51 @@ export function ProjectWorkspace({
   useEffect(() => {
     selectedAgentIdRef.current = selectedAgentId;
   }, [selectedAgentId]);
+
+  // Persist editor panel sizes (local only; never touches project data).
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      try {
+        const raw = window.localStorage.getItem("graize-editor-layout");
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as { office?: unknown; palette?: unknown };
+        if (typeof parsed.office === "number") {
+          setOfficeWidth(Math.max(250, Math.min(560, Math.round(parsed.office))));
+        }
+        if (typeof parsed.palette === "number") {
+          setPaletteWidth(Math.max(200, Math.min(440, Math.round(parsed.palette))));
+        }
+      } catch {
+        // Ignore unavailable/corrupt layout preferences.
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "graize-editor-layout",
+        JSON.stringify({ office: officeWidth, palette: paletteWidth }),
+      );
+    } catch {
+      // Layout still works when storage is unavailable.
+    }
+  }, [officeWidth, paletteWidth]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    function closeMenu(event: PointerEvent) {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest("[data-editor-menu]")) setOpenMenu(null);
+    }
+    document.addEventListener("pointerdown", closeMenu);
+    return () => document.removeEventListener("pointerdown", closeMenu);
+  }, [openMenu]);
+
+  useEffect(() => {
+    return () => cleanupDragRef.current?.();
+  }, []);
 
   useEffect(() => {
     if (!dirty) return;
@@ -559,14 +660,8 @@ export function ProjectWorkspace({
     setSelectedBlockId(null);
   }
 
-  function handleReporterClick(reporter: ReporterType) {
-    showNotice(
-      "info",
-      `“${REPORTERS[reporter].label}” is a pill check. Add an If or Repeat until block, then pick this pill from the check inside it.`,
-    );
-  }
-
   function handleAddBlock(kind: PaletteKind) {
+    if (Date.now() < suppressPaletteClickRef.current) return;
     if (!activeAgent) return;
     const scripts = activeAgent.scripts;
     if (countAgentBlocks(scripts) >= MAX_BLOCKS_PER_AGENT) {
@@ -797,7 +892,7 @@ export function ProjectWorkspace({
         if (target.parentId !== null) {
           showNotice(
             "info",
-            "Start when and Stop when blocks sit at the top, outside other blocks.",
+            "Start when and Stop when hats sit at the top of the workspace, outside other blocks.",
           );
           return;
         }
@@ -836,26 +931,25 @@ export function ProjectWorkspace({
         return;
       }
 
-      let dropTarget = target;
-      if (dropTarget.parentId === null) {
-        const fallback = firstStartTarget(scripts);
-        if (!fallback) {
-          showNotice(
-            "info",
-            "Add a Start when block first (it's in the Start category), then stack blocks under it.",
-          );
-          setPaletteCategory("events");
-          return;
-        }
-        dropTarget = fallback;
-      }
-
-      const next = insertBlockAt(scripts, dropTarget, block);
+      // Dropping a normal block onto the top-level workspace leaves it loose
+      // (like Scratch): it stays there but does not run until attached.
+      const next = insertBlockAt(scripts, target, block);
       if (next === scripts) return;
       updateScripts(activeAgentId, () => next);
       setSelectedBlockId(block.id);
-      setActiveTarget({ ...dropTarget, index: dropTarget.index + 1 });
-      setNotice(null);
+      setActiveTarget(
+        target.parentId === null
+          ? null
+          : { ...target, index: target.index + 1 },
+      );
+      setNotice(
+        target.parentId === null
+          ? {
+              tone: "info",
+              text: "Dropped in the workspace as a loose block. Snap it under Start when to make it run.",
+            }
+          : null,
+      );
       scrollToBlock(block.id);
       return;
     }
@@ -863,20 +957,12 @@ export function ProjectWorkspace({
     const blockId = payload.blockId;
     const location = findBlockLocation(scripts, blockId);
     if (!location) return;
-    const movingHat =
-      location.block.type === "start_when" || location.block.type === "stop_when";
+    const movingHat = isHatBlock(location.block);
 
-    if (target.parentId === null && !movingHat) {
-      showNotice(
-        "info",
-        "Start when and Stop when blocks go at the top. Stack blocks live inside a Start when script or a C-block.",
-      );
-      return;
-    }
     if (target.parentId !== null && movingHat) {
       showNotice(
         "info",
-        "Start when and Stop when blocks can only sit at the top, outside other blocks.",
+        "Start when and Stop when hats can only sit at the top of the workspace.",
       );
       return;
     }
@@ -891,6 +977,306 @@ export function ProjectWorkspace({
     setSelectedBlockId(blockId);
     setActiveTarget(targetAfterBlock(next, blockId));
     setNotice(null);
+  }
+
+  // ------------------------------------------------------------
+  // Resizable editor panels
+  // ------------------------------------------------------------
+
+  function startColumnResize(
+    kind: "office" | "palette",
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startWidth = kind === "office" ? officeWidth : paletteWidth;
+    document.body.classList.add("editor-resizing");
+
+    function onMove(moveEvent: PointerEvent) {
+      const delta = moveEvent.clientX - startX;
+      if (kind === "office") {
+        setOfficeWidth(Math.max(260, Math.min(560, Math.round(startWidth + delta))));
+      } else {
+        setPaletteWidth(Math.max(200, Math.min(440, Math.round(startWidth + delta))));
+      }
+    }
+    function onUp() {
+      document.body.classList.remove("editor-resizing");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  // ------------------------------------------------------------
+  // Scratch-like drag, snap preview, and outline
+  // ------------------------------------------------------------
+
+  function isValidDropTarget(
+    scripts: AgentScripts,
+    payload: BlockDragPayload,
+    target: BodyTarget,
+  ): boolean {
+    if (!isTargetValid(scripts, target)) return false;
+    if (payload.source === "palette") {
+      if (!(PALETTE_KINDS as readonly string[]).includes(payload.kind)) return false;
+      if (
+        (payload.kind === "start_when" || payload.kind === "stop_when") &&
+        target.parentId !== null
+      ) {
+        return false;
+      }
+      return true;
+    }
+    const location = findBlockLocation(scripts, payload.blockId);
+    if (!location) return false;
+    if (isHatBlock(location.block) && target.parentId !== null) return false;
+    if (isTargetInsideBlock(scripts, payload.blockId, target)) return false;
+    return true;
+  }
+
+  function computeDragPreview(
+    clientX: number,
+    clientY: number,
+    payload: BlockDragPayload,
+    scripts: AgentScripts,
+  ): DragTargetPreview | null {
+    const workspaceEl = document.querySelector<HTMLElement>("[data-workspace-root]");
+    if (!workspaceEl) return null;
+    const wsRect = workspaceEl.getBoundingClientRect();
+    if (
+      clientX < wsRect.left ||
+      clientX > wsRect.right ||
+      clientY < wsRect.top ||
+      clientY > wsRect.bottom
+    ) {
+      return null;
+    }
+
+    const element = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+    let target: BodyTarget | null = null;
+    let outline: DragOutline | null = null;
+
+    const zone = element?.closest<HTMLElement>("[data-drop-target]");
+    if (zone?.dataset.dropTarget) {
+      try {
+        const parsed = JSON.parse(zone.dataset.dropTarget) as Partial<BodyTarget>;
+        if (
+          (typeof parsed.parentId === "string" || parsed.parentId === null) &&
+          (parsed.branch === "body" ||
+            parsed.branch === "then" ||
+            parsed.branch === "else") &&
+          typeof parsed.index === "number"
+        ) {
+          target = {
+            parentId: parsed.parentId,
+            branch: parsed.branch,
+            index: parsed.index,
+          };
+          const rect = zone.getBoundingClientRect();
+          outline = {
+            left: rect.left,
+            top: rect.top,
+            width: Math.max(rect.width, 80),
+            height: Math.max(rect.height, 42),
+          };
+        }
+      } catch {
+        target = null;
+      }
+    }
+
+    if (!target) {
+      const blockEl = element?.closest<HTMLElement>("[data-block-id]");
+      const blockId = blockEl?.dataset.blockId;
+      if (blockEl && blockId) {
+        const location = findBlockLocation(scripts, blockId);
+        if (location) {
+          const rect = blockEl.getBoundingClientRect();
+          const before = clientY < rect.top + rect.height / 2;
+          target = {
+            parentId: location.parentId,
+            branch: location.branch,
+            index: location.index + (before ? 0 : 1),
+          };
+          outline = {
+            left: rect.left,
+            top: before ? rect.top - 4 : rect.bottom - 4,
+            width: Math.max(rect.width, 120),
+            height: Math.min(Math.max(rect.height, 42), 72),
+          };
+        }
+      }
+    }
+
+    if (!target) {
+      target = { parentId: null, branch: "body", index: scripts.length };
+      outline = {
+        left: wsRect.left + 12,
+        top: Math.min(wsRect.bottom - 62, Math.max(wsRect.top + 12, clientY - 24)),
+        width: Math.max(160, wsRect.width - 24),
+        height: 50,
+      };
+    }
+
+    if (!outline || !isValidDropTarget(scripts, payload, target)) return null;
+    return { target, outline };
+  }
+
+  function beginDrag(
+    payload: BlockDragPayload,
+    event: ReactPointerEvent<HTMLElement>,
+    sourceElement: HTMLElement,
+  ) {
+    if (!activeAgent) return;
+    cleanupDragRef.current?.();
+    const rect = sourceElement.getBoundingClientRect();
+    const clone = sourceElement.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll(".sb-actions, .sb-zone").forEach((node) => node.remove());
+    const originals = sourceElement.querySelectorAll("input, textarea");
+    const clonedFields = clone.querySelectorAll("input, textarea");
+    originals.forEach((original, index) => {
+      const cloned = clonedFields[index] as HTMLInputElement | HTMLTextAreaElement | undefined;
+      if (!cloned) return;
+      const value = (original as HTMLInputElement | HTMLTextAreaElement).value;
+      if (cloned.tagName === "INPUT") cloned.setAttribute("value", value);
+      else cloned.textContent = value;
+    });
+    clone.removeAttribute("id");
+    clone.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
+
+    if (payload.source === "canvas") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+
+    const initial: ActiveDrag = {
+      payload,
+      x: event.clientX,
+      y: event.clientY,
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      width: Math.max(140, Math.min(rect.width, window.innerWidth - 24)),
+      height: rect.height,
+      html: clone.outerHTML,
+      moved: false,
+      pointerId: event.pointerId,
+    };
+    activeDragRef.current = initial;
+    setActiveDrag(initial);
+    dragTargetRef.current = null;
+    setDragTargetPreview(null);
+    document.body.classList.add("sb-dragging");
+
+    const scripts = activeAgent.scripts;
+
+    function cleanup() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.classList.remove("sb-dragging");
+      activeDragRef.current = null;
+      dragTargetRef.current = null;
+      setActiveDrag(null);
+      setDragTargetPreview(null);
+      cleanupDragRef.current = null;
+    }
+
+    function onMove(moveEvent: PointerEvent) {
+      if (moveEvent.pointerId !== initial.pointerId) return;
+      const current = activeDragRef.current;
+      if (!current) return;
+      const dx = moveEvent.clientX - current.startX;
+      const dy = moveEvent.clientY - current.startY;
+      const moved = current.moved || Math.hypot(dx, dy) > 4;
+      const next = {
+        ...current,
+        x: moveEvent.clientX,
+        y: moveEvent.clientY,
+        moved,
+      };
+      activeDragRef.current = next;
+      setActiveDrag(next);
+      if (moved) {
+        const preview = computeDragPreview(
+          moveEvent.clientX,
+          moveEvent.clientY,
+          payload,
+          scripts,
+        );
+        dragTargetRef.current = preview;
+        setDragTargetPreview(preview);
+      }
+    }
+
+    function onUp(upEvent: PointerEvent) {
+      if (upEvent.pointerId !== initial.pointerId) return;
+      const current = activeDragRef.current;
+      const preview = dragTargetRef.current;
+      cleanup();
+      if (!current?.moved) return;
+      if (payload.source === "palette") {
+        suppressPaletteClickRef.current = Date.now() + 450;
+      }
+      if (preview) {
+        handleDropOnTarget(preview.target, payload);
+        setOpenMenu(null);
+      }
+    }
+
+    cleanupDragRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function handlePalettePointerDown(
+    kind: PaletteKind,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    beginDrag({ source: "palette", kind }, event, event.currentTarget);
+  }
+
+  function handleStartBlockDrag(blockId: string, event: ReactPointerEvent<HTMLElement>) {
+    const blockElement = (event.currentTarget as HTMLElement).closest<HTMLElement>(
+      "[data-block-id]",
+    );
+    if (!blockElement) return;
+    beginDrag({ source: "canvas", blockId }, event, blockElement);
+  }
+
+  // ------------------------------------------------------------
+  // File menu actions
+  // ------------------------------------------------------------
+
+  async function handleDuplicateProject() {
+    setOpenMenu(null);
+    if (saving || publishing || duplicating) return;
+    if (dirty) {
+      const saved = await saveDraft({ silent: true });
+      if (!saved) return;
+    }
+    setDuplicating(true);
+    try {
+      const result = await duplicateProject(projectId);
+      if (!result.ok || !result.projectId) {
+        showNotice("error", result.error ?? "We couldn't duplicate that project.");
+        return;
+      }
+      router.push(`/projects/${result.projectId}`);
+    } catch {
+      showNotice("error", "We couldn't duplicate that project. Please try again.");
+    } finally {
+      setDuplicating(false);
+    }
   }
 
   // ------------------------------------------------------------
@@ -1106,7 +1492,7 @@ export function ProjectWorkspace({
       } else {
         showNotice(
           "info",
-          "Checked all triggers — nothing is due right now. Triggers also check themselves every 15 seconds while Graize is open.",
+          "Checked all triggers - nothing is due right now. The Graize server checks automatically in the background even when this tab is closed.",
         );
       }
       router.refresh();
@@ -1207,9 +1593,19 @@ export function ProjectWorkspace({
   const hasStop = activeAgent.scripts.some((script) => script.type === "stop_when");
 
   return (
-    <div className="mx-auto max-w-[1320px]">
-      {/* Top bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div
+      ref={workspaceRef}
+      className="mx-auto max-w-[1680px] p-3 sm:p-4"
+      style={
+        {
+          "--office-width": `${officeWidth}px`,
+          "--palette-width": `${paletteWidth}px`,
+        } as CSSProperties
+      }
+    >
+      {/* Editor top bar */}
+      <div className="editor-topbar flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-slate-300 bg-white px-3 py-2 shadow-[0_2px_0_rgba(15,23,42,0.12)]">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <Link
           href="/projects"
           onClick={(event) => {
@@ -1220,13 +1616,165 @@ export function ProjectWorkspace({
               event.preventDefault();
             }
           }}
-          className="inline-flex items-center gap-1.5 rounded-full text-sm font-extrabold text-muted transition hover:text-ink focus-visible:ring-4 focus-visible:ring-sun"
+          className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-sm font-extrabold text-slate-700 transition hover:bg-slate-100 hover:text-ink focus-visible:ring-4 focus-visible:ring-sun"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
-          All my projects
+          Return
         </Link>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="relative" data-editor-menu>
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={openMenu === "file"}
+            onClick={() => setOpenMenu((current) => (current === "file" ? null : "file"))}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-2 text-sm font-extrabold text-slate-700 transition hover:bg-slate-100 hover:text-ink focus-visible:ring-4 focus-visible:ring-sun"
+          >
+            File
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+          </button>
+          {openMenu === "file" && (
+            <div
+              role="menu"
+              aria-label="File menu"
+              className="absolute left-0 top-[calc(100%+6px)] z-50 w-64 rounded-2xl border-2 border-slate-200 bg-white p-1.5 text-sm shadow-[0_12px_30px_-12px_rgba(15,23,42,0.35)]"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={saving || publishing || !dirty}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void saveDraft();
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left font-extrabold text-ink transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Save className="size-4" aria-hidden="true" />
+                Save changes
+                <span className="ml-auto text-[10px] font-bold text-slate-400">
+                  {dirty ? "unsaved" : "saved"}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={duplicating || saving || publishing}
+                onClick={() => void handleDuplicateProject()}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left font-extrabold text-ink transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {duplicating ? (
+                  <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Copy className="size-4" aria-hidden="true" />
+                )}
+                {duplicating ? "Duplicating…" : "Duplicate project"}
+              </button>
+              <div className="my-1 border-t border-slate-200" />
+              <p className="flex items-center gap-1.5 px-3 pb-1 pt-1 text-[10px] font-extrabold uppercase tracking-wide text-slate-400">
+                <FolderOpen className="size-3.5" aria-hidden="true" />
+                Open another project
+              </p>
+              <div className="max-h-48 overflow-y-auto">
+                {otherProjects.filter((item) => item.id !== projectId).length === 0 ? (
+                  <p className="px-3 py-2 text-xs font-semibold text-slate-400">
+                    No other projects yet.
+                  </p>
+                ) : (
+                  otherProjects
+                    .filter((item) => item.id !== projectId)
+                    .map((item) => (
+                      <Link
+                        key={item.id}
+                        href={`/projects/${item.id}`}
+                        role="menuitem"
+                        onClick={(event) => {
+                          if (
+                            dirty &&
+                            !window.confirm(
+                              "You have unsaved changes. Open another project without saving?",
+                            )
+                          ) {
+                            event.preventDefault();
+                          } else {
+                            setOpenMenu(null);
+                          }
+                        }}
+                        className="flex items-center gap-2 rounded-xl px-3 py-2 font-bold text-slate-700 transition hover:bg-slate-100 hover:text-ink"
+                      >
+                        <FileText className="size-4 shrink-0 text-slate-400" aria-hidden="true" />
+                        <span className="truncate">{item.title}</span>
+                      </Link>
+                    ))
+                )}
+              </div>
+              <div className="my-1 border-t border-slate-200" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled
+                title="Export is planned for a later update"
+                className="flex w-full cursor-not-allowed items-center gap-2 rounded-xl px-3 py-2 text-left font-bold text-slate-400 opacity-70"
+              >
+                <FileText className="size-4" aria-hidden="true" />
+                Export project… (soon)
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="relative" data-editor-menu>
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={openMenu === "edit"}
+            onClick={() => setOpenMenu((current) => (current === "edit" ? null : "edit"))}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-2 text-sm font-extrabold text-slate-700 transition hover:bg-slate-100 hover:text-ink focus-visible:ring-4 focus-visible:ring-sun"
+          >
+            Edit
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+          </button>
+          {openMenu === "edit" && (
+            <div
+              role="menu"
+              aria-label="Edit menu"
+              className="absolute left-0 top-[calc(100%+6px)] z-50 w-64 rounded-2xl border-2 border-slate-200 bg-white p-1.5 text-sm shadow-[0_12px_30px_-12px_rgba(15,23,42,0.35)]"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setKeyDialogOpen(true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left font-extrabold text-ink transition hover:bg-slate-100"
+              >
+                <Settings className="size-4" aria-hidden="true" />
+                API keys &amp; settings
+                <span className="ml-auto flex items-center gap-1" aria-hidden="true">
+                  <span
+                    className={cn(
+                      "size-2 rounded-full",
+                      aiStatus.configured ? "bg-mint" : "bg-clay",
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "size-2 rounded-full",
+                      curioStatus.configured ? "bg-mint" : "bg-clay",
+                    )}
+                  />
+                </span>
+              </button>
+              <p className="px-3 pb-1 pt-1 text-[10px] font-semibold leading-snug text-slate-400">
+                DeepSeek powers thinking and checks. CurioSearch (Tavily) powers web
+                research.
+              </p>
+            </div>
+          )}
+        </div>
+        </div>
+
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 rounded-full border-2 border-line bg-white px-3 py-1.5 text-xs font-extrabold text-muted">
             {dirty ? (
               <>
@@ -1421,13 +1969,13 @@ export function ProjectWorkspace({
         </div>
       )}
 
-      {/* Two-panel workspace */}
+      {/* Resizable editor workspace */}
       <section
         aria-label="Project workspace"
-        className="mt-5 grid items-start gap-4 xl:grid-cols-[340px_minmax(0,1fr)]"
+        className="editor-workspace-panels mt-3 items-start"
       >
-        {/* Panel 1: office */}
-        <aside className="card p-3.5 sm:p-4 xl:sticky xl:top-5">
+        {/* Panel 1: office / agent canvas */}
+        <aside className="card min-w-0 p-3.5 sm:p-4">
           <div className="mb-3 flex items-center justify-between gap-2 px-1">
             <div>
               <p className="eyebrow bg-sun-soft">Agent office</p>
@@ -1586,16 +2134,27 @@ export function ProjectWorkspace({
           </div>
         </aside>
 
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize agent canvas"
+          title="Drag to resize the agent canvas"
+          className="editor-resize-handle hidden lg:flex"
+          onPointerDown={(event) => startColumnResize("office", event)}
+        >
+          <span className="editor-resize-grip" aria-hidden="true" />
+        </div>
+
         {/* Panel 2: block studio */}
         <div className="card min-w-0 overflow-hidden">
-          <div className="grid min-w-0 lg:grid-cols-[240px_minmax(0,1fr)]">
+          <div className="editor-studio-grid min-w-0">
             {/* Block box */}
-            <div className="min-w-0 border-b-2 border-line bg-paper/70 p-4 lg:border-b-0 lg:border-r-2">
+            <div className="editor-palette-panel min-w-0 bg-paper/60 p-4">
               <BlockPalette
                 category={paletteCategory}
                 onCategoryChange={setPaletteCategory}
                 onAddBlock={handleAddBlock}
-                onReporterClick={handleReporterClick}
+                onPalettePointerDown={handlePalettePointerDown}
               />
 
               <div
@@ -1617,13 +2176,26 @@ export function ProjectWorkspace({
                     ? `Key ${aiStatus.keyHint ?? "saved"} · model deepseek-flash`
                     : "Manual blocks run without AI. Add a key when you want the AI step to think and use tools."}
                 </p>
+                <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-extrabold text-ink">
+                  <Search className="size-3.5" aria-hidden="true" />
+                  {curioStatus.configured ? "CurioSearch ready" : "CurioSearch not connected"}
+                </p>
+                <p className="mt-0.5 text-[11px] font-semibold leading-snug text-ink/70">
+                  {curioStatus.configured
+                    ? curioStatus.source === "account"
+                      ? `Tavily key ${curioStatus.keyHint ?? "saved"} · curio_search tool`
+                      : "Using server Tavily key · curio_search tool"
+                    : "Optional: add a Tavily key so agents can research the web."}
+                </p>
                 <button
                   type="button"
                   onClick={() => setKeyDialogOpen(true)}
                   className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-full border-2 border-ink/15 bg-white px-3 py-1.5 text-[11px] font-extrabold text-ink transition hover:border-ink focus-visible:ring-4 focus-visible:ring-sun"
                 >
                   <KeyRound className="size-3.5" aria-hidden="true" />
-                  {aiStatus.configured ? "Manage AI key" : "Add AI key"}
+                  {aiStatus.configured || curioStatus.configured
+                    ? "Manage API keys"
+                    : "Add API keys"}
                 </button>
               </div>
 
@@ -1672,6 +2244,17 @@ export function ProjectWorkspace({
                   </li>
                 </ol>
               </div>
+            </div>
+
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize block palette"
+              title="Drag to resize the block palette"
+              className="editor-resize-handle hidden lg:flex"
+              onPointerDown={(event) => startColumnResize("palette", event)}
+            >
+              <span className="editor-resize-grip" aria-hidden="true" />
             </div>
 
             {/* Agent recipe */}
@@ -1777,7 +2360,7 @@ export function ProjectWorkspace({
                   onMoveBlock={handleMoveBlock}
                   onDuplicateBlock={handleDuplicateBlock}
                   onActivateTarget={handleActivateTarget}
-                  onDropOnTarget={handleDropOnTarget}
+                  onStartBlockDrag={handleStartBlockDrag}
                 />
               </div>
             </div>
@@ -1789,10 +2372,51 @@ export function ProjectWorkspace({
         <AiKeyDialog
           open
           status={aiStatus}
+          curioStatus={curioStatus}
           onClose={() => setKeyDialogOpen(false)}
           onSaved={(status) => void handleKeySaved(status)}
+          onCurioSaved={(status) => {
+            setCurioStatus(status);
+            showNotice(
+              "ok",
+              status.configured
+                ? "CurioSearch key saved! Agents can now research the web with curio_search."
+                : "CurioSearch key removed. Agents can't use curio_search until you add a key again.",
+            );
+          }}
         />
       )}
+
+      {activeDrag &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="sb-drag-layer" aria-hidden="true">
+            {dragTargetPreview && (
+              <div
+                className="sb-snap-outline"
+                style={{
+                  left: dragTargetPreview.outline.left,
+                  top: dragTargetPreview.outline.top,
+                  width: dragTargetPreview.outline.width,
+                  height: dragTargetPreview.outline.height,
+                }}
+              />
+            )}
+            <div
+              className={cn(
+                "sb-drag-ghost",
+                dragTargetPreview && "sb-drag-ghost-snapping",
+              )}
+              style={{
+                left: activeDrag.x - activeDrag.offsetX,
+                top: activeDrag.y - activeDrag.offsetY,
+                width: activeDrag.width,
+              }}
+              dangerouslySetInnerHTML={{ __html: activeDrag.html }}
+            />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

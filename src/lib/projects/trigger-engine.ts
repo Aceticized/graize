@@ -56,6 +56,28 @@ import type {
 
 const MAX_RUNS_PER_TICK = 4;
 
+declare global {
+  // Serializes evaluation ticks for the same user in this server process. The
+  // background scheduler and manual "Check triggers now" share this lock.
+  var __graizeAgentTickLocks: Map<string, Promise<void>> | undefined;
+}
+
+async function withUserTickLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const locks = (globalThis.__graizeAgentTickLocks ??= new Map<string, Promise<void>>());
+  const previous = locks.get(userId) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  locks.set(userId, settled);
+  try {
+    return await next;
+  } finally {
+    if (locks.get(userId) === settled) locks.delete(userId);
+  }
+}
+
 type IncomingDm = {
   id: number;
   senderName: string;
@@ -71,7 +93,7 @@ type TickProject = {
   ownerName: string;
 };
 
-type ClaimedRun = {
+export type TriggerClaim = {
   project: TickProject;
   agent: ProjectAgent;
   startBlock: StartWhenBlock;
@@ -137,16 +159,7 @@ function specFallsBackToUnknown(parse: TriggerParse): TriggerSpec {
   return parse.spec ?? emptyTriggerSpec();
 }
 
-/**
- * Heartbeat / manual "check triggers" engine.
- *
- * - When `parseOnly` is true, it only creates/refreshes LLM trigger specs and
- *   returns them (used after Save and after adding an API key).
- * - Otherwise it parses stale triggers, checks every due trigger against real
- *   events, runs matching agents through DeepSeek, stores run history, and
- *   returns summaries for toasts/UI.
- */
-export async function runAgentTick(input: {
+export type RunAgentTickInput = {
   supabase: DbClient | null;
   userId: string;
   ownerName: string;
@@ -156,7 +169,158 @@ export async function runAgentTick(input: {
   parseOnly?: boolean;
   /** Re-parse every trigger, even ones that previously succeeded or failed. */
   forceParse?: boolean;
-}): Promise<{ result: TickAgentsResult; storedRuns: ProjectRunRecord[] }> {
+  /**
+   * When true, stop after evaluating and claiming due triggers and return the
+   * claims without executing the agent runs. The server scheduler uses this so
+   * slow DeepSeek runs never delay the next trigger check.
+   */
+  deferRuns?: boolean;
+};
+
+export type RunAgentTickResult = {
+  result: TickAgentsResult;
+  storedRuns: ProjectRunRecord[];
+  claims: TriggerClaim[];
+};
+
+async function persistTriggerRun(
+  supabase: DbClient | null,
+  userId: string,
+  stored: StoredRunInput,
+): Promise<ProjectRunRecord | null> {
+  if (isLocalBackend()) {
+    return localCreateProjectRun(userId, {
+      projectId: stored.project_id,
+      agentId: stored.agent_id,
+      agentName: stored.agent_name,
+      triggerScriptId: stored.trigger_script_id,
+      triggerText: stored.trigger_text,
+      triggerKind: stored.trigger_kind,
+      goal: stored.goal,
+      goalReached: stored.goal_reached,
+      summary: stored.summary,
+      mode: stored.mode,
+      events: stored.events,
+      toolCalls: stored.tool_calls,
+    });
+  }
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from("project_runs")
+    .insert(stored)
+    .select("*")
+    .single();
+  if (error || !data) {
+    console.error("Failed to save project run:", error);
+    return null;
+  }
+  const row = data as Record<string, unknown>;
+  return {
+    id: String(row.id),
+    ...stored,
+    created_at: String(row.created_at ?? new Date().toISOString()),
+  } as ProjectRunRecord;
+}
+
+/** Executes already-claimed trigger runs (through the hybrid DeepSeek runner). */
+export async function executeTriggerClaims(input: {
+  supabase: DbClient | null;
+  userId: string;
+  ownerName: string;
+  timeZone: string;
+  apiKey: string;
+  claims: TriggerClaim[];
+}): Promise<{ runs: TickAgentsResult["runs"]; storedRuns: ProjectRunRecord[] }> {
+  const { supabase, userId, ownerName, timeZone, apiKey, claims } = input;
+  const runs: TickAgentsResult["runs"] = [];
+  const storedRuns: ProjectRunRecord[] = [];
+
+  for (const claim of claims) {
+    try {
+      const enabledStart = claim.startBlock;
+      const agentForRun: NormalAgent = {
+        id: claim.agent.id,
+        name: claim.agent.name,
+        mascot: isAgentMascot(claim.agent.mascot) ? claim.agent.mascot : "pip",
+        scripts: claim.agent.scripts,
+      };
+      const output = await executeAgentRun({
+        supabase,
+        userId,
+        ownerName,
+        timeZone,
+        apiKey,
+        project: { id: claim.project.id, title: claim.project.title },
+        agent: {
+          id: agentForRun.id,
+          name: agentForRun.name,
+          mascot: agentForRun.mascot,
+        },
+        startBlock: enabledStart,
+        goal: claim.stopBlock.goal,
+        startTriggerMode: true,
+        triggerSpec: claim.spec,
+        triggerContext: claim.triggerContext,
+      });
+
+      const stored = buildStoredRun({
+        projectId: claim.project.id,
+        agent: { id: agentForRun.id, name: agentForRun.name },
+        startBlock: enabledStart,
+        triggerText: enabledStart.trigger,
+        triggerKind: claim.spec.kind,
+        mode: "trigger",
+        goal: claim.stopBlock.goal,
+        output,
+      });
+
+      let record = await persistTriggerRun(supabase, userId, stored);
+      if (!record) {
+        record = {
+          id: `local-${Date.now()}-${storedRuns.length}`,
+          ...stored,
+          created_at: new Date().toISOString(),
+        };
+      }
+      storedRuns.push(record);
+      runs.push({
+        runId: record.id,
+        projectId: claim.project.id,
+        projectTitle: claim.project.title,
+        agentId: agentForRun.id,
+        agentName: agentForRun.name,
+        agentMascot: agentForRun.mascot,
+        triggerText: enabledStart.trigger,
+        triggerKind: claim.spec.kind,
+        goalReached: output.summary.goalReached,
+        summary: output.summary.summary,
+        events: output.events as RunEvent[],
+        toolCalls: output.summary.toolCalls,
+      });
+      if (runs.length >= MAX_RUNS_PER_TICK) break;
+    } catch (error) {
+      console.error("Triggered run failed:", error);
+    }
+  }
+
+  return { runs, storedRuns };
+}
+
+/**
+ * Server-side trigger engine (also used by the manual "Check triggers now" and
+ * legacy client heartbeat fallback).
+ *
+ * - When `parseOnly` is true, it only creates/refreshes LLM trigger specs and
+ *   returns them (used after Save and after adding an API key).
+ * - Otherwise it parses stale triggers, checks every due trigger against real
+ *   events, persists cursor state, and runs matching agents through DeepSeek
+ *   (or returns claims immediately when `deferRuns` is true).
+ */
+export async function runAgentTick(input: RunAgentTickInput): Promise<RunAgentTickResult> {
+  return withUserTickLock(input.userId, () => runAgentTickUnlocked(input));
+}
+
+async function runAgentTickUnlocked(input: RunAgentTickInput): Promise<RunAgentTickResult> {
   const { supabase, userId, ownerName, timeZone, apiKey } = input;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -177,7 +341,7 @@ export async function runAgentTick(input: {
   };
 
   if (filtered.length === 0) {
-    return { result, storedRuns: [] };
+    return { result, storedRuns: [], claims: [] };
   }
 
   // Lazy snapshots so ticks with no due automatic triggers don't load everything.
@@ -242,8 +406,7 @@ export async function runAgentTick(input: {
 
   let parseBlockedError: string | null = null;
 
-  const claimedRuns: ClaimedRun[] = [];
-  const storedRuns: ProjectRunRecord[] = [];
+  const claimedRuns: TriggerClaim[] = [];
 
   async function persistAgentState(
     agentId: string,
@@ -262,41 +425,6 @@ export async function runAgentTick(input: {
     if (error) {
       console.error("Failed to save trigger state:", error);
     }
-  }
-
-  async function persistRun(stored: StoredRunInput): Promise<ProjectRunRecord | null> {
-    if (isLocalBackend()) {
-      return localCreateProjectRun(userId, {
-        projectId: stored.project_id,
-        agentId: stored.agent_id,
-        agentName: stored.agent_name,
-        triggerScriptId: stored.trigger_script_id,
-        triggerText: stored.trigger_text,
-        triggerKind: stored.trigger_kind,
-        goal: stored.goal,
-        goalReached: stored.goal_reached,
-        summary: stored.summary,
-        mode: stored.mode,
-        events: stored.events,
-        toolCalls: stored.tool_calls,
-      });
-    }
-    if (!supabase) return null;
-    const { data, error } = await supabase
-      .from("project_runs")
-      .insert(stored)
-      .select("*")
-      .single();
-    if (error || !data) {
-      console.error("Failed to save project run:", error);
-      return null;
-    }
-    const row = data as Record<string, unknown>;
-    return {
-      id: String(row.id),
-      ...stored,
-      created_at: String(row.created_at ?? new Date().toISOString()),
-    } as ProjectRunRecord;
   }
 
   try {
@@ -639,78 +767,25 @@ export async function runAgentTick(input: {
   }
 
   if (parseOnly) {
-    return { result, storedRuns: [] };
+    return { result, storedRuns: [], claims: [] };
+  }
+
+  if (input.deferRuns) {
+    return { result, storedRuns: [], claims: claimedRuns };
   }
 
   // 3. Run claimed agents through the real DeepSeek loop.
-  for (const claim of claimedRuns) {
-    if (!apiKey) break;
-    try {
-      const enabledStart = claim.startBlock;
-      const agentForRun: NormalAgent = {
-        id: claim.agent.id,
-        name: claim.agent.name,
-        mascot: isAgentMascot(claim.agent.mascot) ? claim.agent.mascot : "pip",
-        scripts: claim.agent.scripts,
-      };
-      const output = await executeAgentRun({
-        supabase,
-        userId,
-        ownerName: claim.project.ownerName,
-        timeZone,
-        apiKey,
-        project: { id: claim.project.id, title: claim.project.title },
-        agent: {
-          id: agentForRun.id,
-          name: agentForRun.name,
-          mascot: agentForRun.mascot,
-        },
-        startBlock: enabledStart,
-        goal: claim.stopBlock.goal,
-        startTriggerMode: true,
-        triggerSpec: claim.spec,
-        triggerContext: claim.triggerContext,
-      });
-
-      const stored = buildStoredRun({
-        projectId: claim.project.id,
-        agent: { id: agentForRun.id, name: agentForRun.name },
-        startBlock: enabledStart,
-        triggerText: enabledStart.trigger,
-        triggerKind: claim.spec.kind,
-        mode: "trigger",
-        goal: claim.stopBlock.goal,
-        output,
-      });
-
-      let record = await persistRun(stored);
-      if (!record) {
-        record = {
-          id: `local-${Date.now()}-${storedRuns.length}`,
-          ...stored,
-          created_at: new Date().toISOString(),
-        };
-      }
-      storedRuns.push(record);
-      result.runs.push({
-        runId: record.id,
-        projectId: claim.project.id,
-        projectTitle: claim.project.title,
-        agentId: agentForRun.id,
-        agentName: agentForRun.name,
-        agentMascot: agentForRun.mascot,
-        triggerText: enabledStart.trigger,
-        triggerKind: claim.spec.kind,
-        goalReached: output.summary.goalReached,
-        summary: output.summary.summary,
-        events: output.events as RunEvent[],
-        toolCalls: output.summary.toolCalls,
-      });
-      if (result.runs.length >= MAX_RUNS_PER_TICK) break;
-    } catch (error) {
-      console.error("Triggered run failed:", error);
-    }
+  if (!apiKey) {
+    return { result, storedRuns: [], claims: claimedRuns };
   }
-
-  return { result, storedRuns };
+  const { runs, storedRuns } = await executeTriggerClaims({
+    supabase,
+    userId,
+    ownerName,
+    timeZone,
+    apiKey,
+    claims: claimedRuns,
+  });
+  result.runs.push(...runs);
+  return { result, storedRuns, claims: claimedRuns };
 }

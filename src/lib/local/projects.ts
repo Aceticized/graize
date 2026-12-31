@@ -1,12 +1,18 @@
 import "server-only";
 
+import { randomUUID } from "node:crypto";
+
 import { withLocalUser } from "@/lib/local/db";
 import {
   isMascotId,
   type AgentScripts,
   type MascotId,
 } from "@/lib/projects/blocks";
-import type { ProjectRunRecord, RunEvent } from "@/lib/projects/run-types";
+import type {
+  ProjectRunRecord,
+  RunEvent,
+  TriggeredRunInfo,
+} from "@/lib/projects/run-types";
 import {
   parseTriggerMap,
   parseTriggerStateMap,
@@ -315,6 +321,71 @@ export async function localSetProjectPublished(
   });
 }
 
+export async function localDuplicateProject(
+  userId: string,
+  projectId: string,
+): Promise<string | null> {
+  return withLocalUser(userId, async (db) => {
+    const projectResult = await db.query<{
+      title: string;
+      description: string;
+    }>(
+      `select title, description from public.projects
+       where id = $1 and owner_id = $2`,
+      [projectId, userId],
+    );
+    const source = projectResult.rows[0];
+    if (!source) return null;
+
+    const agentsResult = await db.query<{
+      name: string;
+      mascot: string;
+      scripts: unknown;
+      trigger_specs: unknown;
+      sort_order: number | string;
+    }>(
+      `select name, mascot, scripts, trigger_specs, sort_order
+       from public.project_agents
+       where project_id = $1
+       order by sort_order asc, created_at asc`,
+      [projectId],
+    );
+
+    const copyTitle = `${source.title} copy`.slice(0, 80);
+    const newProjectResult = await db.query<{ id: string }>(
+      `insert into public.projects (owner_id, title, description)
+       values ($1, $2, $3)
+       returning id`,
+      [userId, copyTitle, source.description],
+    );
+    const newProjectId = newProjectResult.rows[0].id;
+
+    try {
+      for (let index = 0; index < agentsResult.rows.length; index += 1) {
+        const agent = agentsResult.rows[index];
+        await db.query(
+          `insert into public.project_agents
+             (id, project_id, name, mascot, scripts, trigger_specs, sort_order)
+           values ($1, $2, $3, $4, $5::jsonb, '{}'::jsonb, $6)`,
+          [
+            randomUUID(),
+            newProjectId,
+            agent.name,
+            agent.mascot,
+            JSON.stringify(Array.isArray(agent.scripts) ? agent.scripts : []),
+            index,
+          ],
+        );
+      }
+    } catch (error) {
+      await db.query("delete from public.projects where id = $1", [newProjectId]);
+      throw error;
+    }
+
+    return newProjectId;
+  });
+}
+
 export async function localDeleteProject(
   userId: string,
   projectId: string,
@@ -427,6 +498,50 @@ export async function localCreateProjectRun(
       ],
     );
     return mapRunRow(result.rows[0]);
+  });
+}
+
+export async function localListTriggeredRunsSince(
+  userId: string,
+  sinceIso: string,
+  limit = 10,
+): Promise<TriggeredRunInfo[]> {
+  const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+  return withLocalUser(userId, async (db) => {
+    type TriggeredRow = RunRow & {
+      project_title: string;
+      agent_mascot: string | null;
+    };
+    const result = await db.query<TriggeredRow>(
+      `select r.id, r.project_id, r.agent_id, r.agent_name, r.trigger_script_id,
+              r.trigger_text, r.trigger_kind, r.goal, r.goal_reached, r.summary,
+              r.mode, r.events, r.tool_calls, r.created_at,
+              p.title as project_title,
+              pa.mascot as agent_mascot
+       from public.project_runs r
+       join public.projects p on p.id = r.project_id
+       left join public.project_agents pa on pa.id = r.agent_id
+       where r.mode = 'trigger'
+         and r.created_at > $1
+       order by r.created_at asc, r.id asc
+       limit $2`,
+      [sinceIso, safeLimit],
+    );
+    return result.rows.map((row) => ({
+      runId: row.id,
+      projectId: row.project_id,
+      projectTitle: row.project_title,
+      agentId: row.agent_id,
+      agentName: row.agent_name,
+      agentMascot:
+        row.agent_mascot && isMascotId(row.agent_mascot) ? row.agent_mascot : "pip",
+      triggerText: row.trigger_text,
+      triggerKind: row.trigger_kind as TriggerKind,
+      goalReached: row.goal_reached,
+      summary: row.summary,
+      events: Array.isArray(row.events) ? (row.events as RunEvent[]) : [],
+      toolCalls: Number(row.tool_calls),
+    }));
   });
 }
 

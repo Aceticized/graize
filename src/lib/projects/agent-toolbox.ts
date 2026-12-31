@@ -34,6 +34,12 @@ import {
 } from "@/lib/local/notes";
 import { localSendProjectChatMessage } from "@/lib/local/project-chat";
 import { localCreateAlarm, localDeleteAlarm } from "@/lib/local/time";
+import {
+  curioSearch,
+  friendlyCurioSearchError,
+  resolveCurioSearchKey,
+  type CurioSearchResponse,
+} from "@/lib/curio-search";
 import type { DbClient } from "@/lib/supabase/server";
 import type {
   Alarm,
@@ -692,6 +698,35 @@ export class AgentToolbox {
       ...(data as ProjectChatMessage),
       id: Number((data as ProjectChatMessage).id),
     };
+  }
+
+  // ============================================================
+  // CurioSearch (Tavily-backed web research)
+  // ============================================================
+
+  async runCurioSearch(input: {
+    query: string;
+    maxResults?: number;
+    searchDepth?: "basic" | "advanced";
+    includeAnswer?: boolean;
+  }): Promise<CurioSearchResponse> {
+    const resolved = await resolveCurioSearchKey(this.supabase, this.userId);
+    if (!resolved) {
+      throw new AgentActionError(
+        "CurioSearch isn't connected. Open Edit → API keys and add a Tavily API key for CurioSearch.",
+      );
+    }
+    try {
+      return await curioSearch({
+        apiKey: resolved.apiKey,
+        query: input.query,
+        maxResults: input.maxResults,
+        searchDepth: input.searchDepth,
+        includeAnswer: input.includeAnswer,
+      });
+    } catch (error) {
+      throw new AgentActionError(friendlyCurioSearchError(error));
+    }
   }
 
   /** Used only when an agent stops without having sent any project-chat update. */

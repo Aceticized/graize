@@ -701,6 +701,7 @@
   display: flex;
   width: 100%;
   cursor: grab;
+  touch-action: none;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 5px;
@@ -1075,5 +1076,238 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ============================================================
+   Full-screen block editor chrome, resizable panels, drag/snap
+   ============================================================ */
+
+.editor-workspace-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.editor-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.editor-palette-panel {
+  border-bottom: 2px solid var(--color-line);
+}
+
+.editor-resize-handle {
+  display: none;
+  align-self: stretch;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.editor-resize-grip {
+  width: 4px;
+  height: 56px;
+  border-radius: 999px;
+  background: #94a3b8;
+  opacity: 0.6;
+  transition:
+    background 0.15s ease,
+    opacity 0.15s ease,
+    height 0.15s ease;
+}
+
+.editor-resize-handle:hover .editor-resize-grip {
+  height: 82px;
+  background: #3b82f6;
+  opacity: 1;
+}
+
+.editor-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+@media (min-width: 1024px) {
+  .editor-workspace-panels {
+    grid-template-columns: var(--office-width, 340px) 12px minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .editor-studio-grid {
+    grid-template-columns: var(--palette-width, 250px) 12px minmax(0, 1fr);
+  }
+
+  .editor-palette-panel {
+    border-bottom: 0;
+  }
+
+  .editor-resize-handle.hidden {
+    display: flex;
+  }
+}
+
+/* Working blocks canvas */
+.sb-workspace {
+  min-height: 520px;
+  border: 2px solid #cbd5e1;
+  border-radius: 18px;
+  background-color: #e9ecf1;
+  background-image: radial-gradient(rgba(100, 116, 139, 0.24) 1px, transparent 1px);
+  background-size: 18px 18px;
+  padding: 16px;
+  overflow: auto;
+}
+
+.sb-script-stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 24px;
+  min-width: 0;
+}
+
+.sb-workspace .sb-script-stack > .sb-zone-root {
+  display: none;
+}
+
+.sb-script-column,
+.sb-loose-column {
+  display: flex;
+  min-width: 280px;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.sb-start-column,
+.sb-loose-column {
+  max-width: 560px;
+}
+
+.sb-loose-column {
+  gap: 4px;
+}
+
+.sb-loose-badge {
+  align-self: flex-start;
+  border: 1px dashed #94a3b8;
+  border-radius: 999px;
+  background: rgba(248, 250, 252, 0.9);
+  padding: 2px 8px;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.sb-hat {
+  flex: 0 0 auto;
+}
+
+.sb-start.sb-start-hat,
+.sb-stop.sb-stop-hat {
+  border-radius: 18px 18px 9px 9px;
+  padding: 8px 10px;
+}
+
+.sb-stop.sb-stop-hat {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.sb-start-body {
+  margin-top: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.sb-start-body > .sb-stack > .sb-zone:first-child {
+  min-height: 6px;
+  margin-top: 0;
+}
+
+.sb-start-body > .sb-stack {
+  gap: 0;
+}
+
+.sb-cond-semantic {
+  flex: 1 1 18rem;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.58);
+}
+
+.sb-cond-semantic .sb-trigger-preview {
+  margin-top: 0;
+}
+
+/* Drag ghost, snap outline, and wiggle */
+.sb-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.sb-drag-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  pointer-events: none;
+}
+
+.sb-snap-outline {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+  border: 2px dashed #2563eb;
+  border-radius: 16px;
+  background: rgba(59, 130, 246, 0.14);
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.7);
+  pointer-events: none;
+}
+
+.sb-drag-ghost {
+  position: absolute;
+  z-index: 2;
+  max-width: calc(100vw - 16px);
+  opacity: 0.97;
+  pointer-events: none;
+  filter: drop-shadow(0 14px 18px rgba(15, 23, 42, 0.35));
+  transform-origin: center;
+}
+
+.sb-drag-ghost input,
+.sb-drag-ghost textarea,
+.sb-drag-ghost button,
+.sb-drag-ghost select {
+  pointer-events: none;
+}
+
+.sb-drag-ghost-snapping {
+  animation: sb-snap-shake 0.16s linear infinite;
+}
+
+@keyframes sb-snap-shake {
+  0% {
+    transform: translate(0, 0) rotate(0deg);
+  }
+  25% {
+    transform: translate(-1px, 0.5px) rotate(-0.45deg);
+  }
+  50% {
+    transform: translate(1px, -0.5px) rotate(0.45deg);
+  }
+  75% {
+    transform: translate(-0.75px, -0.5px) rotate(-0.3deg);
+  }
+  100% {
+    transform: translate(0, 0) rotate(0deg);
   }
 }

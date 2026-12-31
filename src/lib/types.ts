@@ -199,6 +199,17 @@ export type ProjectChatSummary = {
   lastMessageAt: string | null;
 };
 
+export type ClockAlertKind = "alarm_ring" | "timer_finished";
+
+export type ClockAlert = {
+  id: string;
+  kind: ClockAlertKind;
+  title: string;
+  body: string;
+  data: Record<string, unknown>;
+  created_at: string;
+};
+
 export type CountdownTimer = {
   id: string;
   user_id: string;
