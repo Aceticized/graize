@@ -94,8 +94,12 @@ export const TRIGGER_KIND_LABELS: Record<TriggerKind, string> = {
   unknown: "Unclear trigger",
 };
 
+// Bump this when parser semantics change so previously stored trigger specs
+// are treated as stale and are re-read automatically by the server scheduler.
+const TRIGGER_PARSER_REVISION = "direct-message-vs-project-chat-v2";
+
 export function hashTriggerText(text: string): string {
-  const normalized = text.trim().toLowerCase();
+  const normalized = `${text.trim().toLowerCase()}\n::${TRIGGER_PARSER_REVISION}`;
   let hash = 2166136261;
   for (let index = 0; index < normalized.length; index += 1) {
     hash ^= normalized.charCodeAt(index);
@@ -271,7 +275,7 @@ export function normalizeTriggerSpec(raw: unknown): TriggerSpec {
     contentContains: cleanString(raw.contentContains, 200),
     titleContains: cleanString(raw.titleContains, 120),
     alarmLabelContains: cleanString(raw.alarmLabelContains, 80),
-    source,
+    source: kind === "project_message" ? source : null,
   };
 
   // If the parser supplied a kind but forgot its key field, make the fallback

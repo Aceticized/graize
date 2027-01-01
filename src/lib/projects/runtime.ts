@@ -44,7 +44,7 @@ import type { TriggerSpec } from "@/lib/projects/triggers";
 import type { DbClient } from "@/lib/supabase/server";
 import type { Classmate } from "@/lib/types";
 
-const MAX_TURNS = 8;
+const MAX_TURNS = 10;
 const MAX_TOOL_CALLS = 28;
 const MAX_AI_CALLS_PER_RUN = 4;
 const MAX_TOTAL_TOOL_CALLS_PER_RUN = 60;
@@ -52,6 +52,11 @@ const MAX_HARNESS_STEPS = 240;
 const MAX_FOREVER_TURNS = 12;
 const MAX_REPEAT_UNTIL_TURNS = 50;
 const MAX_TOOL_OUTPUT_CHARS = 14_000;
+// Long Markdown notes and research summaries are generated inside tool-call
+// arguments. A small output cap truncates that JSON mid-string, which used to
+// surface as "Tool arguments weren't valid JSON." and burn through the turn
+// budget on retries.
+const MAX_AI_OUTPUT_TOKENS = 4096;
 
 // ============================================================
 // Tool definitions exposed to DeepSeek
@@ -333,7 +338,7 @@ const NOTES_TOOLS: DeepSeekToolDef[] = [
     function: {
       name: "notes_create",
       description:
-        "Create a real note in the owner's Notes tool. Content is Markdown and renders with headings, bold, italic, lists, checkboxes, quotes, tables, links, and code blocks. Fails if a note with the same title already exists.",
+        "Create a real note in the owner's Notes tool. Content is Markdown and renders with headings, bold, italic, lists, checkboxes, quotes, tables, links, and code blocks. Fails if a note with the same title already exists. Keep each call to roughly 4,000 characters or fewer; for a long note, create a concise first section and add the rest with notes_append so the tool arguments are never cut off.",
       parameters: {
         type: "object",
         properties: {
@@ -349,7 +354,7 @@ const NOTES_TOOLS: DeepSeekToolDef[] = [
     function: {
       name: "notes_update",
       description:
-        "Replace the full Markdown content of an existing note (and optionally rename it).",
+        "Replace the full Markdown content of an existing note (and optionally rename it). Keep each call to roughly 4,000 characters or fewer; for a long rewrite, update with the first section and add the rest with notes_append.",
       parameters: {
         type: "object",
         properties: {
@@ -499,6 +504,128 @@ function toolsForEnabled(enabledTools: ToolKey[]): DeepSeekToolDef[] {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Some model replies contain literal newlines/tabs inside JSON strings or a
+ * markdown code fence around the object. Escape control characters inside
+ * string literals so ordinary multi-line Markdown tool arguments still parse.
+ */
+function escapeControlCharsInStrings(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function removeTrailingCommasOutsideStrings(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let next = index + 1;
+      while (next < text.length && /\s/.test(text[next])) next += 1;
+      if (text[next] === "}" || text[next] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseToolArguments(
+  raw: string,
+  truncated: boolean,
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+  const trimmed = (raw || "{}").trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  const candidates = [
+    unfenced,
+    escapeControlCharsInStrings(unfenced),
+    removeTrailingCommasOutsideStrings(escapeControlCharsInStrings(unfenced)),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (isRecord(parsed)) return { ok: true, args: parsed };
+      return { ok: false, error: "Tool arguments must be a JSON object." };
+    } catch {
+      // Try the next tolerant form.
+    }
+  }
+
+  if (truncated) {
+    return {
+      ok: false,
+      error:
+        "Tool arguments weren't valid JSON because the reply was cut off at the output limit. Retry this tool call with smaller arguments — for a long note, create it with a short first section and add the rest with notes_append.",
+    };
+  }
+  return {
+    ok: false,
+    error: "Tool arguments weren't valid JSON. Call the tool again with a valid JSON object.",
+  };
 }
 
 function requireText(args: Record<string, unknown>, key: string, max = 4000): string {
@@ -1306,6 +1433,9 @@ ${disabled.length > 0 ? `DISABLED for this run: ${toolLabelList(disabled)}. Do n
 - Messages tools manage real classmate DMs (list classmates/conversations, read a DM thread, send a DM). A person must share one of ${input.ownerName}'s classes.
 - CurioSearch (curio_search) researches the web and returns a short answer plus source results (title, URL, snippet). Use it for current facts, explanations, or research when asked; include source links when you report findings. If CurioSearch reports it isn't connected, tell the owner to add a Tavily key in Edit → API keys.
 - Always call a tool to do something; never pretend a tool succeeded. If a tool returns an error, read it and adapt or report it.
+- Keep tool calls reasonably small. For long notes, write a concise first section with notes_create (about 4,000 characters or fewer) and add the rest with notes_append instead of sending an entire long document in one call.
+- If a tool call fails because its arguments were cut off or weren't valid JSON, retry with shorter content or split the work into smaller calls; don't repeat the same oversized call.
+- As soon as the goal is satisfied, call finish_task instead of running extra turns.
 
 CURRENT LOCAL CONTEXT (${input.timeZone}):
 - ${local.dateLabel} at ${local.timeLabel}
@@ -1652,7 +1782,7 @@ class HybridAgentRunner {
           messages,
           tools,
           toolChoice: "auto",
-          maxTokens: 1400,
+          maxTokens: MAX_AI_OUTPUT_TOKENS,
           temperature: 0.2,
           timeoutMs: 60_000,
         });
@@ -1670,8 +1800,14 @@ class HybridAgentRunner {
         return { goalReached: false, summary: message, fatal: true };
       }
 
+      const finishReason = response.finish_reason ?? null;
       const calls: DeepSeekToolCall[] = response.tool_calls ?? [];
       if (calls.length === 0) {
+        if (finishReason === "length") {
+          const message = `${agentName}'s answer was cut off before it finished. Try again, or ask for a shorter note or summary.`;
+          this.emitError(blockId, message, "Oops! I need a little help.");
+          return { goalReached: false, summary: message, fatal: false };
+        }
         const finalText = (response.content ?? "").trim();
         const summary = finalText.slice(0, 1500) || `${agentName} finished the task.`;
         this.emit({
@@ -1710,13 +1846,12 @@ class HybridAgentRunner {
         const name = call.function.name;
         let args: Record<string, unknown> = {};
         let argsError: string | null = null;
-        try {
-          const parsed = JSON.parse(call.function.arguments || "{}");
-          if (isRecord(parsed)) args = parsed;
-          else argsError = "Tool arguments must be a JSON object.";
-        } catch {
-          argsError = "Tool arguments weren't valid JSON.";
-        }
+        const parsedArgs = parseToolArguments(
+          call.function.arguments,
+          finishReason === "length",
+        );
+        if (parsedArgs.ok) args = parsedArgs.args;
+        else argsError = parsedArgs.error;
 
         const group = TOOL_GROUP[name];
         if (!group) {
@@ -1835,6 +1970,67 @@ class HybridAgentRunner {
         }
         break;
       }
+    }
+
+    // One last wrap-up call so work finished on the final turn can still be
+    // reported as the goal result instead of being marked as a failed run.
+    try {
+      const finishTool = tools.find((tool) => tool.function.name === "finish_task");
+      if (finishTool) {
+        const wrapUp = await callDeepSeek({
+          apiKey: this.input.apiKey!,
+          messages: [
+            ...messages,
+            {
+              role: "user",
+              content:
+                "You reached the AI turn limit. Do not call any more work tools. If the Stop when goal is already satisfied by the observations above, call finish_task now with goal_reached true. Otherwise call finish_task with goal_reached false and briefly explain what is still missing.",
+            },
+          ],
+          tools: [finishTool],
+          toolChoice: { type: "function", function: { name: "finish_task" } },
+          maxTokens: 600,
+          temperature: 0.2,
+          timeoutMs: 60_000,
+        });
+        const finishCall = (wrapUp.tool_calls ?? []).find(
+          (call) => call.function.name === "finish_task",
+        );
+        if (finishCall) {
+          const parsed = parseToolArguments(
+            finishCall.function.arguments,
+            wrapUp.finish_reason === "length",
+          );
+          if (parsed.ok) {
+            const outcome = await executeTool(
+              "finish_task",
+              parsed.args,
+              this.toolbox,
+              agentName,
+              this.input.timeZone,
+            );
+            const finish = outcome.finish;
+            if (finish) {
+              this.emit({
+                kind: "ai",
+                status: finish.goalReached ? "goal" : "warning",
+                blockId,
+                log: finish.goalReached
+                  ? `${agentName}'s AI step reached the goal: “${clipText(finish.summary, 240)}”`
+                  : `${agentName}'s AI step couldn't finish yet: ${clipText(finish.summary, 240)}`,
+                bubble: null,
+              });
+              return {
+                goalReached: finish.goalReached,
+                summary: finish.summary,
+                fatal: false,
+              };
+            }
+          }
+        }
+      }
+    } catch (error) {
+      console.error("DeepSeek wrap-up finish failed:", error);
     }
 
     const message = `${agentName} used all ${MAX_TURNS} AI turns before calling finish_task, so the AI step paused.`;

@@ -42,6 +42,8 @@ export type DeepSeekResponseMessage = {
   role: "assistant";
   content: string | null;
   tool_calls?: DeepSeekToolCall[];
+  /** Present on the object returned by callDeepSeek (e.g. "stop", "tool_calls", "length"). */
+  finish_reason?: string | null;
 };
 
 export type DeepSeekToolChoice =
@@ -198,7 +200,7 @@ export async function callDeepSeek(input: {
   }
 
   let data: {
-    choices?: Array<{ message?: DeepSeekResponseMessage }>;
+    choices?: Array<{ message?: DeepSeekResponseMessage; finish_reason?: string | null }>;
   };
   try {
     data = JSON.parse(text) as typeof data;
@@ -210,7 +212,8 @@ export async function callDeepSeek(input: {
     });
   }
 
-  const message = data.choices?.[0]?.message;
+  const choice = data.choices?.[0];
+  const message = choice?.message;
   if (!message) {
     throw new DeepSeekError("DeepSeek returned no message", {
       status: response.status,
@@ -219,7 +222,10 @@ export async function callDeepSeek(input: {
     });
   }
 
-  return message;
+  return {
+    ...message,
+    finish_reason: choice?.finish_reason ?? null,
+  };
 }
 
 /** Cheap request used when saving an API key so obvious mistakes show up right away. */
