@@ -324,6 +324,7 @@ export async function localSetProjectPublished(
 export async function localDuplicateProject(
   userId: string,
   projectId: string,
+  suffix = "copy",
 ): Promise<string | null> {
   return withLocalUser(userId, async (db) => {
     const projectResult = await db.query<{
@@ -331,7 +332,7 @@ export async function localDuplicateProject(
       description: string;
     }>(
       `select title, description from public.projects
-       where id = $1 and owner_id = $2`,
+       where id = $1 and (owner_id = $2 or published = true)`,
       [projectId, userId],
     );
     const source = projectResult.rows[0];
@@ -351,7 +352,7 @@ export async function localDuplicateProject(
       [projectId],
     );
 
-    const copyTitle = `${source.title} copy`.slice(0, 80);
+    const copyTitle = `${source.title} ${suffix}`.slice(0, 80);
     const newProjectResult = await db.query<{ id: string }>(
       `insert into public.projects (owner_id, title, description)
        values ($1, $2, $3)

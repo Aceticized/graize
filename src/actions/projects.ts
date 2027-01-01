@@ -653,25 +653,39 @@ export async function setProjectPublished(
 // Duplicate (File -> Save a copy)
 // ============================================================
 
-export async function duplicateProject(
+async function copyProjectForUser(
   projectId: string,
+  suffix: "copy" | "remix",
 ): Promise<{ ok: boolean; projectId?: string; error?: string }> {
   if (typeof projectId !== "string" || !UUID_REGEX.test(projectId)) {
     return { ok: false, error: "That project couldn't be found." };
   }
 
+  const copyError =
+    suffix === "remix"
+      ? "We couldn't remix that project. Please try again."
+      : "We couldn't duplicate that project. Please try again.";
+
   if (isLocalBackend()) {
     const userId = await requireLocalUserId();
     try {
-      const newId = await localDuplicateProject(userId, projectId);
+      const newId = await localDuplicateProject(userId, projectId, suffix);
       if (!newId) {
-        return { ok: false, error: "That project couldn't be found, or it isn't yours." };
+        return {
+          ok: false,
+          error:
+            suffix === "remix"
+              ? "That project couldn't be found, or it isn't published."
+              : "That project couldn't be found, or you can't copy it.",
+        };
       }
       revalidateProjectPaths(newId);
+      revalidatePath("/profile");
+      revalidatePath("/projects");
       return { ok: true, projectId: newId };
     } catch (error) {
-      console.error("[graize-local] Failed to duplicate project:", error);
-      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+      console.error(`[graize-local] Failed to ${suffix} project:`, error);
+      return { ok: false, error: copyError };
     }
   }
 
@@ -680,14 +694,36 @@ export async function duplicateProject(
   try {
     const { data: projectData, error: projectError } = await supabase
       .from("projects")
-      .select("title, description")
+      .select("title, description, owner_id, published")
       .eq("id", projectId)
-      .eq("owner_id", userId)
       .maybeSingle();
     if (projectError || !projectData) {
-      return { ok: false, error: "That project couldn't be found, or it isn't yours." };
+      return {
+        ok: false,
+        error:
+          suffix === "remix"
+            ? "That project couldn't be found, or it isn't published."
+            : "That project couldn't be found, or you can't copy it.",
+      };
     }
-    const source = projectData as { title: string; description: string };
+    const source = projectData as {
+      title: string;
+      description: string;
+      owner_id: string;
+      published: boolean;
+    };
+    if (source.owner_id !== userId && !source.published) {
+      return {
+        ok: false,
+        error:
+          suffix === "remix"
+            ? "That project couldn't be found, or it isn't published."
+            : "That project couldn't be found, or you can't copy it.",
+      };
+    }
+    if (suffix === "remix" && !source.published) {
+      return { ok: false, error: "Only published projects can be remixed." };
+    }
     const { data: agentsData, error: agentsError } = await supabase
       .from("project_agents")
       .select("name, mascot, scripts, sort_order")
@@ -695,21 +731,21 @@ export async function duplicateProject(
       .order("sort_order", { ascending: true })
       .order("created_at", { ascending: true });
     if (agentsError) {
-      console.error("Failed to read project agents for duplicate:", agentsError);
-      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+      console.error(`Failed to read project agents for ${suffix}:`, agentsError);
+      return { ok: false, error: copyError };
     }
     const { data: newProject, error: insertError } = await supabase
       .from("projects")
       .insert({
         owner_id: userId,
-        title: `${source.title} copy`.slice(0, 80),
+        title: `${source.title} ${suffix}`.slice(0, 80),
         description: source.description,
       })
       .select("id")
       .single();
     if (insertError || !newProject) {
-      console.error("Failed to create duplicated project:", insertError);
-      return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+      console.error(`Failed to create ${suffix} project:`, insertError);
+      return { ok: false, error: copyError };
     }
     const newId = String((newProject as { id: string }).id);
     const agents = (agentsData ?? []) as Array<{
@@ -731,17 +767,31 @@ export async function duplicateProject(
         sort_order: index,
       });
       if (agentError) {
-        console.error("Failed to copy project agent:", agentError);
+        console.error(`Failed to copy project agent for ${suffix}:`, agentError);
         await supabase.from("projects").delete().eq("id", newId).eq("owner_id", userId);
-        return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+        return { ok: false, error: copyError };
       }
     }
     revalidateProjectPaths(newId);
+    revalidatePath("/profile");
+    revalidatePath("/projects");
     return { ok: true, projectId: newId };
   } catch (error) {
-    console.error("Failed to duplicate project:", error);
-    return { ok: false, error: "We couldn't duplicate that project. Please try again." };
+    console.error(`Failed to ${suffix} project:`, error);
+    return { ok: false, error: copyError };
   }
+}
+
+export async function duplicateProject(
+  projectId: string,
+): Promise<{ ok: boolean; projectId?: string; error?: string }> {
+  return copyProjectForUser(projectId, "copy");
+}
+
+export async function remixProject(
+  projectId: string,
+): Promise<{ ok: boolean; projectId?: string; error?: string }> {
+  return copyProjectForUser(projectId, "remix");
 }
 
 // ============================================================

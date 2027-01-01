@@ -1311,3 +1311,228 @@
     transform: translate(0, 0) rotate(0deg);
   }
 }
+
+/* ============================================================
+   Notes printable paper view
+   ============================================================ */
+
+.note-paper-stage {
+  min-height: 560px;
+  border-top: 2px solid var(--color-line);
+  background-color: #e9ecf1;
+  background-image: radial-gradient(rgba(100, 116, 139, 0.22) 1px, transparent 1px);
+  background-size: 18px 18px;
+  padding: 28px 14px 44px;
+}
+
+.printable-paper {
+  display: flex;
+  width: 100%;
+  max-width: 816px;
+  min-height: 1056px;
+  margin: 0 auto;
+  flex-direction: column;
+  border-radius: 4px;
+  background: #ffffff;
+  padding: 68px 76px 54px;
+  color: #1f2937;
+  box-shadow:
+    0 14px 34px rgba(15, 23, 42, 0.18),
+    0 2px 0 rgba(15, 23, 42, 0.08);
+}
+
+.note-paper-header {
+  text-align: center;
+}
+
+.note-paper-kicker {
+  color: #8b93a7;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.note-paper-title {
+  margin-top: 18px;
+  color: #111827;
+  font-family: var(--font-display);
+  font-size: 2.1rem;
+  font-weight: 700;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.note-paper-meta {
+  margin-top: 10px;
+  color: #9ca3af;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.note-paper-rule {
+  margin: 26px auto 30px;
+  width: 54px;
+  height: 4px;
+  border-radius: 999px;
+  background: #d1d5db;
+}
+
+.note-paper-content {
+  flex: 1;
+  color: #1f2937;
+  font-size: 15.5px;
+  line-height: 1.75;
+}
+
+.note-paper-content h1,
+.note-paper-content h2,
+.note-paper-content h3,
+.note-paper-content h4 {
+  color: #111827;
+}
+
+.note-paper-blank {
+  color: #9ca3af;
+  font-style: italic;
+}
+
+.note-paper-footer {
+  margin-top: 44px;
+  border-top: 1px solid #e5e7eb;
+  padding-top: 14px;
+  color: #9ca3af;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+
+@media (max-width: 639px) {
+  .note-paper-stage {
+    padding: 16px 8px 28px;
+  }
+
+  .printable-paper {
+    min-height: 0;
+    padding: 38px 24px 34px;
+  }
+
+  .note-paper-title {
+    font-size: 1.65rem;
+  }
+}
+
+@media print {
+  @page {
+    size: letter;
+    margin: 0.75in;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  .printable-paper,
+  .printable-paper * {
+    visibility: visible !important;
+  }
+
+  .printable-paper {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    color: #111111 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .note-paper-kicker,
+  .note-paper-meta,
+  .note-paper-rule,
+  .note-paper-footer {
+    display: none !important;
+  }
+
+  .note-paper-header {
+    margin-bottom: 18pt;
+    text-align: left;
+  }
+
+  .note-paper-title {
+    margin-top: 0 !important;
+    color: #111111 !important;
+    font-size: 22pt !important;
+  }
+
+  .note-paper-content {
+    color: #111111 !important;
+    font-size: 11pt !important;
+    line-height: 1.55 !important;
+  }
+
+  .note-paper-content a {
+    color: #111111 !important;
+    text-decoration: underline !important;
+  }
+
+  .note-paper-content pre {
+    overflow: visible !important;
+    border: 1px solid #cccccc !important;
+    border-radius: 4pt !important;
+    background: #f5f5f5 !important;
+    padding: 8pt 10pt !important;
+    color: #111111 !important;
+    font-size: 9pt !important;
+    white-space: pre-wrap !important;
+  }
+
+  .note-paper-content pre code {
+    color: #111111 !important;
+  }
+
+  .note-paper-content code {
+    background: #f3f4f6 !important;
+    color: #111111 !important;
+  }
+
+  .note-paper-content blockquote {
+    border-left: 3pt solid #999999 !important;
+    border-radius: 0 4pt 4pt 0 !important;
+    background: #f7f7f7 !important;
+    padding: 6pt 10pt !important;
+    color: #111111 !important;
+  }
+
+  .note-paper-content th {
+    background: #f2f2f2 !important;
+  }
+
+  .note-paper-content th,
+  .note-paper-content td {
+    border: 1px solid #bbbbbb !important;
+  }
+
+  .note-paper-content img,
+  .note-paper-content tr,
+  .note-paper-content blockquote,
+  .note-paper-content pre {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

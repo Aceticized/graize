@@ -18,6 +18,11 @@ import {
   localListProjectSummaries,
 } from "@/lib/local/projects";
 import {
+  localGetProjectSocial,
+  localListCommunityProjects,
+  localListStarredProjects,
+} from "@/lib/local/project-social";
+import {
   localListStopwatches,
   localListTimers,
 } from "@/lib/local/clock-extra";
@@ -61,14 +66,18 @@ import type {
   ConversationSummary,
   DirectConversation,
   DirectMessage,
+  CommunityProjectSummary,
   Note,
   Profile,
   Project,
   ProjectAgent,
   ProjectChatMessage,
   ProjectChatSummary,
+  ProjectComment,
   ProjectDetail,
+  ProjectSocialState,
   ProjectSummary,
+  StarredProjectSummary,
   Stopwatch,
 } from "@/lib/types";
 
@@ -643,6 +652,202 @@ export async function getProjectDetail(
     agents,
     isOwner: row.owner_id === viewerId,
   };
+}
+
+// ============================================================
+// Project social: likes, comments, private stars, community
+// ============================================================
+
+type SupabaseSocialCommentRow = {
+  id: string;
+  project_id: string;
+  content: string;
+  created_at: string;
+  author:
+    | {
+        id: string;
+        username: string;
+        name: string;
+        avatar_url: string | null;
+      }
+    | Array<{
+        id: string;
+        username: string;
+        name: string;
+        avatar_url: string | null;
+      }>
+    | null;
+};
+
+export async function getProjectSocial(
+  supabase: DbClient | null,
+  projectId: string,
+  viewerId: string,
+): Promise<ProjectSocialState> {
+  if (isLocalBackend()) {
+    return localGetProjectSocial(viewerId, projectId);
+  }
+  const empty: ProjectSocialState = {
+    likeCount: 0,
+    commentCount: 0,
+    viewerLiked: false,
+    viewerStarred: false,
+    comments: [],
+  };
+  if (!supabase) return empty;
+
+  const [likesCountResult, viewerLikeResult, viewerStarResult, commentsResult] =
+    await Promise.all([
+      supabase
+        .from("project_likes")
+        .select("*", { count: "exact", head: true })
+        .eq("project_id", projectId),
+      supabase
+        .from("project_likes")
+        .select("project_id")
+        .eq("project_id", projectId)
+        .eq("user_id", viewerId)
+        .maybeSingle(),
+      supabase
+        .from("project_stars")
+        .select("project_id")
+        .eq("project_id", projectId)
+        .eq("user_id", viewerId)
+        .maybeSingle(),
+      supabase
+        .from("project_comments")
+        .select(
+          "id, project_id, content, created_at, author:profiles!project_comments_author_id_fkey(id, username, name, avatar_url)",
+        )
+        .eq("project_id", projectId)
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true }),
+    ]);
+
+  if (likesCountResult.error) {
+    console.error("Failed to count project likes:", likesCountResult.error);
+  }
+  if (commentsResult.error) {
+    console.error("Failed to load project comments:", commentsResult.error);
+  }
+
+  const comments: ProjectComment[] = [];
+  for (const row of (commentsResult.data ?? []) as unknown as SupabaseSocialCommentRow[]) {
+    const author = firstRelation(row.author);
+    if (!author) continue;
+    comments.push({
+      id: row.id,
+      project_id: row.project_id,
+      author_id: author.id,
+      author_username: author.username,
+      author_name: author.name,
+      author_avatar_url: author.avatar_url,
+      content: row.content,
+      created_at: row.created_at,
+    });
+  }
+
+  return {
+    likeCount: likesCountResult.count ?? 0,
+    commentCount: comments.length,
+    viewerLiked: Boolean(viewerLikeResult.data),
+    viewerStarred: Boolean(viewerStarResult.data),
+    comments,
+  };
+}
+
+type SupabaseCommunityProjectRow = Project & {
+  owner: ClassroomMemberProfile | ClassroomMemberProfile[] | null;
+};
+
+export async function getStarredProjectsForUser(
+  supabase: DbClient | null,
+  userId: string,
+): Promise<StarredProjectSummary[]> {
+  if (isLocalBackend()) {
+    return localListStarredProjects(userId);
+  }
+  if (!supabase) return [];
+
+  const { data, error } = await supabase
+    .from("project_stars")
+    .select(
+      "created_at, project:projects!project_stars_project_id_fkey(*, owner:profiles!projects_owner_id_fkey(id, username, name, avatar_url))",
+    )
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    console.error("Failed to load starred projects:", error);
+    return [];
+  }
+
+  type StarRow = {
+    created_at: string;
+    project: SupabaseCommunityProjectRow | SupabaseCommunityProjectRow[] | null;
+  };
+  const rows = (data ?? []) as unknown as StarRow[];
+  const projects: Array<{ project: SupabaseCommunityProjectRow; owner: ClassroomMemberProfile; starredAt: string }> = [];
+  for (const row of rows) {
+    const project = firstRelation(row.project);
+    if (!project || !project.published) continue;
+    const owner = firstRelation(project.owner);
+    if (!owner) continue;
+    projects.push({ project, owner, starredAt: row.created_at });
+  }
+  const summaries = await attachProjectAgentCounts(
+    supabase,
+    projects.map((item) => item.project),
+  );
+  return summaries.map((summary, index) => ({
+    ...summary,
+    owner: projects[index].owner,
+    starred_at: projects[index].starredAt,
+  }));
+}
+
+export async function getCommunityProjects(
+  supabase: DbClient | null,
+  viewerId: string,
+  limit = 12,
+): Promise<CommunityProjectSummary[]> {
+  if (isLocalBackend()) {
+    return localListCommunityProjects(viewerId, limit);
+  }
+  if (!supabase) return [];
+
+  const safeLimit = Math.max(1, Math.min(24, Math.trunc(limit)));
+  const { data, error } = await supabase
+    .from("projects")
+    .select(
+      "*, owner:profiles!projects_owner_id_fkey(id, username, name, avatar_url)",
+    )
+    .eq("published", true)
+    .neq("owner_id", viewerId)
+    .order("published_at", { ascending: false })
+    .order("updated_at", { ascending: false })
+    .limit(safeLimit);
+
+  if (error) {
+    console.error("Failed to load community projects:", error);
+    return [];
+  }
+
+  const rows = (data ?? []) as unknown as SupabaseCommunityProjectRow[];
+  const valid: Array<{ project: SupabaseCommunityProjectRow; owner: ClassroomMemberProfile }> = [];
+  for (const row of rows) {
+    const owner = firstRelation(row.owner);
+    if (!owner) continue;
+    valid.push({ project: row, owner });
+  }
+  const summaries = await attachProjectAgentCounts(
+    supabase,
+    valid.map((item) => item.project),
+  );
+  return summaries.map((summary, index) => ({
+    ...summary,
+    owner: valid[index].owner,
+  }));
 }
 
 // ============================================================

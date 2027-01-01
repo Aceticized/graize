@@ -4,7 +4,8 @@ import { CalendarDays, FolderOpen, Pencil, Star, Users } from "lucide-react";
 import { Avatar } from "@/components/avatar";
 import { Mascot } from "@/components/mascot";
 import { ProfileProjects } from "@/components/profile/profile-projects";
-import type { Profile, ProjectSummary } from "@/lib/types";
+import { ProfileStarredProjects } from "@/components/profile/profile-starred-projects";
+import type { Profile, ProjectSummary, StarredProjectSummary } from "@/lib/types";
 import { formatMonthYear } from "@/lib/utils";
 
 type ProfileViewProps = {
@@ -12,6 +13,7 @@ type ProfileViewProps = {
   isOwn: boolean;
   classroomCount?: number;
   projects: ProjectSummary[];
+  starredProjects?: StarredProjectSummary[];
 };
 
 export function ProfileView({
@@ -19,6 +21,7 @@ export function ProfileView({
   isOwn,
   classroomCount,
   projects,
+  starredProjects,
 }: ProfileViewProps) {
   const joined = formatMonthYear(profile.created_at);
   const stats = [
@@ -40,6 +43,17 @@ export function ProfileView({
       iconClassName: "bg-acid text-ink",
       cardClassName: "border-acid bg-sun-soft",
     },
+    ...(isOwn && starredProjects !== undefined
+      ? [
+          {
+            label: "Starred privately",
+            value: String(starredProjects.length),
+            icon: Star,
+            iconClassName: "bg-sun text-ink",
+            cardClassName: "border-acid bg-sun-soft",
+          },
+        ]
+      : []),
     {
       label: "Joined Graize",
       value: joined,
@@ -154,6 +168,10 @@ export function ProfileView({
         isOwn={isOwn}
         username={profile.username}
       />
+
+      {isOwn && starredProjects !== undefined && (
+        <ProfileStarredProjects projects={starredProjects} />
+      )}
     </div>
   );
 }

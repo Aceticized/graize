@@ -10,12 +10,14 @@ import {
   CircleCheck,
   Code,
   Eye,
+  FileText,
   Heading2,
   Italic,
   List,
   ListChecks,
   ListOrdered,
   LoaderCircle,
+  Printer,
   Save,
   SquarePen,
   TextQuote,
@@ -26,7 +28,7 @@ import { deleteNote, saveNote } from "@/actions/notes";
 import type { Note } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type EditorMode = "write" | "preview";
+type EditorMode = "write" | "preview" | "paper";
 
 const EDITOR_MODES: Array<{
   key: EditorMode;
@@ -35,6 +37,7 @@ const EDITOR_MODES: Array<{
 }> = [
   { key: "write", label: "Write", icon: SquarePen },
   { key: "preview", label: "Preview", icon: Eye },
+  { key: "paper", label: "Paper", icon: FileText },
 ];
 
 const FORMAT_BUTTONS = [
@@ -338,6 +341,18 @@ export function NoteEditor({ note }: NoteEditorProps) {
                 })}
               </div>
 
+              {mode === "paper" && (
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="btn-primary px-4 py-2.5"
+                  aria-label="Print paper or save as PDF"
+                >
+                  <Printer className="size-5" aria-hidden="true" />
+                  Print
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleDelete}
@@ -429,6 +444,39 @@ export function NoteEditor({ note }: NoteEditorProps) {
               className="block min-h-[500px] w-full resize-y bg-white p-5 text-base font-semibold leading-relaxed text-ink outline-none placeholder:font-medium placeholder:text-muted/50 sm:p-6"
             />
           </>
+        ) : mode === "paper" ? (
+          <div className="note-paper-stage">
+            <article className="printable-paper" aria-label="Printable note paper">
+              <header className="note-paper-header">
+                <p className="note-paper-kicker">Graize Notes</p>
+                <h1 className="note-paper-title">
+                  {title.trim() || "Untitled note"}
+                </h1>
+                <p className="note-paper-meta">
+                  {wordCount} {wordCount === 1 ? "word" : "words"}
+                </p>
+              </header>
+              <div className="note-paper-rule" aria-hidden="true" />
+              <div className="note-paper-content markdown-preview">
+                {content.trim() ? (
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    components={markdownComponents}
+                  >
+                    {content}
+                  </ReactMarkdown>
+                ) : (
+                  <p className="note-paper-blank">
+                    This note is blank. Tap Write to add some words, then come back
+                    to print your paper.
+                  </p>
+                )}
+              </div>
+              <footer className="note-paper-footer">
+                Made with Graize Notes
+              </footer>
+            </article>
+          </div>
         ) : (
           <div className="min-h-[500px] bg-white p-5 sm:p-6">
             {content.trim() ? (
@@ -461,7 +509,9 @@ export function NoteEditor({ note }: NoteEditorProps) {
       <p className="mt-3 px-1 text-sm font-semibold leading-relaxed text-muted">
         {mode === "write"
           ? "Highlight some words, then tap a button to style them. Or just type — it's up to you!"
-          : "This is how your note will look. Tap Write to keep going."}
+          : mode === "paper"
+            ? "This is your note on printable paper. Tap Print to print it or save it as a PDF."
+            : "This is how your note will look. Tap Write to keep going, or Paper to print it."}
       </p>
     </form>
   );

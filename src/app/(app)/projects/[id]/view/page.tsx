@@ -11,8 +11,9 @@ import {
 
 import { Avatar } from "@/components/avatar";
 import { ProjectShowcase } from "@/components/projects/project-showcase";
+import { ProjectSocialPanel } from "@/components/projects/project-social-panel";
 import { requireProfile } from "@/lib/auth";
-import { getProjectDetail } from "@/lib/data";
+import { getProjectDetail, getProjectSocial } from "@/lib/data";
 import { formatMonthYear } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -36,6 +37,8 @@ export default async function ProjectViewPage({ params }: ProjectViewPageProps) 
   if (!project.published && !isOwner) {
     notFound();
   }
+
+  const social = await getProjectSocial(supabase, project.id, userId);
 
   return (
     <div className="mx-auto max-w-6xl">
@@ -122,6 +125,16 @@ export default async function ProjectViewPage({ params }: ProjectViewPageProps) 
             Open editor
           </Link>
         </div>
+      )}
+
+      {project.published && (
+        <ProjectSocialPanel
+          projectId={project.id}
+          published={project.published}
+          isOwner={isOwner}
+          viewerId={userId}
+          initial={social}
+        />
       )}
 
       <div className="mt-6">

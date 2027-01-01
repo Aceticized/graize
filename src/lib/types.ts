@@ -179,6 +179,34 @@ export type ProjectDetail = {
   isOwner: boolean;
 };
 
+export type ProjectComment = {
+  id: string;
+  project_id: string;
+  author_id: string;
+  author_username: string;
+  author_name: string;
+  author_avatar_url: string | null;
+  content: string;
+  created_at: string;
+};
+
+export type ProjectSocialState = {
+  likeCount: number;
+  commentCount: number;
+  viewerLiked: boolean;
+  viewerStarred: boolean;
+  comments: ProjectComment[];
+};
+
+export type StarredProjectSummary = ProjectSummary & {
+  owner: ClassroomMemberProfile;
+  starred_at: string;
+};
+
+export type CommunityProjectSummary = ProjectSummary & {
+  owner: ClassroomMemberProfile;
+};
+
 export type ProjectChatMessage = {
   id: number;
   project_id: string;

@@ -2,10 +2,11 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Blocks, Plus, Sparkles } from "lucide-react";
 
+import { CommunityProjectList } from "@/components/projects/community-project-list";
 import { ProjectCard } from "@/components/projects/project-card";
 import { ProjectCreateForm } from "@/components/projects/project-create-form";
 import { requireProfile } from "@/lib/auth";
-import { getOwnProjectSummaries } from "@/lib/data";
+import { getCommunityProjects, getOwnProjectSummaries } from "@/lib/data";
 
 export const metadata: Metadata = {
   title: "Projects",
@@ -13,7 +14,10 @@ export const metadata: Metadata = {
 
 export default async function ProjectsPage() {
   const { supabase, userId } = await requireProfile();
-  const projects = await getOwnProjectSummaries(supabase, userId);
+  const [projects, communityProjects] = await Promise.all([
+    getOwnProjectSummaries(supabase, userId),
+    getCommunityProjects(supabase, userId, 6),
+  ]);
   const publishedCount = projects.filter((project) => project.published).length;
 
   return (
@@ -93,6 +97,8 @@ export default async function ProjectsPage() {
           </div>
         </aside>
       </div>
+
+      <CommunityProjectList projects={communityProjects} />
     </div>
   );
 }

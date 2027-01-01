@@ -10,6 +10,7 @@ import type {
   DirectMessage,
   Note,
   ProjectChatMessage,
+  ProjectComment,
   Stopwatch,
 } from "@/lib/types";
 
@@ -159,3 +160,23 @@ export type ProjectChatPollResult = {
 };
 
 export type RunProjectActionResult = ProjectRunResult;
+
+export type ProjectLikeResult = {
+  ok: boolean;
+  liked?: boolean;
+  likeCount?: number;
+  error?: string;
+};
+
+export type ProjectStarResult = {
+  ok: boolean;
+  starred?: boolean;
+  error?: string;
+};
+
+export type ProjectCommentResult = {
+  ok: boolean;
+  comment?: ProjectComment;
+  commentCount?: number;
+  error?: string;
+};

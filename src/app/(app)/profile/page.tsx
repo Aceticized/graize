@@ -2,7 +2,11 @@ import type { Metadata } from "next";
 
 import { ProfileView } from "@/components/profile/profile-view";
 import { requireProfile } from "@/lib/auth";
-import { getClassroomSummaries, getOwnProjectSummaries } from "@/lib/data";
+import {
+  getClassroomSummaries,
+  getOwnProjectSummaries,
+  getStarredProjectsForUser,
+} from "@/lib/data";
 
 export const metadata: Metadata = {
   title: "Your profile",
@@ -10,9 +14,10 @@ export const metadata: Metadata = {
 
 export default async function ProfilePage() {
   const { supabase, userId, profile } = await requireProfile();
-  const [classrooms, projects] = await Promise.all([
+  const [classrooms, projects, starredProjects] = await Promise.all([
     getClassroomSummaries(supabase, userId),
     getOwnProjectSummaries(supabase, userId),
+    getStarredProjectsForUser(supabase, userId),
   ]);
 
   return (
@@ -22,6 +27,7 @@ export default async function ProfilePage() {
         isOwn
         classroomCount={classrooms.length}
         projects={projects}
+        starredProjects={starredProjects}
       />
     </div>
   );
